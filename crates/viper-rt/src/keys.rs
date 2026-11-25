@@ -307,10 +307,65 @@ pub fn read_game_keyboard() -> KeyTable {
     // SAFETY: the patcher verified the instruction that references both globals; they are static
     // data of the game image.
     unsafe {
-        let current = core::ptr::read_volatile(game_addr(KEYBOARD_CURRENT) as *const u32);
+        let index = || core::ptr::read_volatile(game_addr(KEYBOARD_CURRENT) as *const u32);
         let mut buffers = [0u8; 2 * KEYBOARD_BUFFER];
-        core::ptr::copy_nonoverlapping(game_addr(KEYBOARD_STATE) as *const u8, buffers.as_mut_ptr(), buffers.len());
+        // The game refills the inactive buffer and then flips the index. If it flips while we copy,
+        // the buffer we took for current may already be being refilled (keys reading as released
+        // for a moment, which would count as a second press), so copy again until the index holds.
+        let mut current = index();
+        for _ in 0..4 {
+            core::ptr::copy_nonoverlapping(game_addr(KEYBOARD_STATE) as *const u8, buffers.as_mut_ptr(), buffers.len());
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            let after = index();
+            if after == current {
+                break;
+            }
+            current = after;
+        }
         KeyTable::from_double_buffer(&buffers, current)
+    }
+}
+
+/// Press detection for every key (what a menu needs while it is open): [`KeyPresses::poll`] returns
+/// the keys that went down since the previous poll, ignoring releases shorter than
+/// [`RELEASE_DEBOUNCE_MS`], like [`Hotkeys::poll_at`].
+#[derive(Clone, Debug, Default)]
+pub struct KeyPresses {
+    held: Vec<Key>,
+    /// `(key, released at)` for recently released keys.
+    released: Vec<(Key, u64)>,
+}
+
+impl KeyPresses {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Treats every key held right now as already pressed, so opening a menu with a key doesn't
+    /// also count that key as a menu press.
+    pub fn sync(&mut self, ks: &dyn KeyState) {
+        self.held = Key::ALL.iter().copied().filter(|&k| ks.is_down(k)).collect();
+        self.released.clear();
+    }
+
+    pub fn poll(&mut self, ks: &dyn KeyState, now_ms: u64) -> Vec<Key> {
+        self.released.retain(|&(_, at)| now_ms.saturating_sub(at) < RELEASE_DEBOUNCE_MS);
+        let mut pressed = Vec::new();
+        let mut held = Vec::new();
+        for &k in Key::ALL {
+            let down = ks.is_down(k);
+            let was = self.held.contains(&k);
+            if down {
+                held.push(k);
+                if !was && !self.released.iter().any(|&(r, _)| r == k) {
+                    pressed.push(k);
+                }
+            } else if was {
+                self.released.push((k, now_ms));
+            }
+        }
+        self.held = held;
+        pressed
     }
 }
 
@@ -320,7 +375,13 @@ pub fn read_game_keyboard() -> KeyTable {
 pub struct Hotkeys {
     bindings: Vec<Option<Chord>>,
     held: Vec<bool>,
+    /// When each chord was last released ([`Hotkeys::poll_at`] only).
+    released_at: Vec<Option<u64>>,
 }
+
+/// With [`Hotkeys::poll_at`], a chord counts as pressed again only once it has been released for
+/// this long, so a release shorter than any real keystroke doesn't make a second press.
+pub const RELEASE_DEBOUNCE_MS: u64 = 50;
 
 impl Hotkeys {
     pub fn new() -> Self {
@@ -331,6 +392,7 @@ impl Hotkeys {
     pub fn add(&mut self, chord: Option<Chord>) -> usize {
         self.bindings.push(chord);
         self.held.push(false);
+        self.released_at.push(None);
         self.bindings.len() - 1
     }
 
@@ -338,6 +400,7 @@ impl Hotkeys {
     pub fn rebind(&mut self, index: usize, chord: Option<Chord>) {
         self.bindings[index] = chord;
         self.held[index] = false;
+        self.released_at[index] = None;
     }
 
     pub fn binding(&self, index: usize) -> Option<Chord> {
@@ -346,13 +409,31 @@ impl Hotkeys {
 
     /// Indices (in binding order) of the chords pressed since the last poll.
     pub fn poll(&mut self, ks: &dyn KeyState) -> Vec<usize> {
+        self.poll_inner(ks, None)
+    }
+
+    /// Like [`Hotkeys::poll`], at time `now_ms`, ignoring releases shorter than
+    /// [`RELEASE_DEBOUNCE_MS`].
+    pub fn poll_at(&mut self, ks: &dyn KeyState, now_ms: u64) -> Vec<usize> {
+        self.poll_inner(ks, Some(now_ms))
+    }
+
+    fn poll_inner(&mut self, ks: &dyn KeyState, now_ms: Option<u64>) -> Vec<usize> {
         let mut fired = Vec::new();
         for (i, b) in self.bindings.iter().enumerate() {
-            let now = b.is_some_and(|c| c.is_held(ks));
-            if now && !self.held[i] {
-                fired.push(i);
+            let down = b.is_some_and(|c| c.is_held(ks));
+            if down && !self.held[i] {
+                let settled = match (now_ms, self.released_at[i]) {
+                    (Some(now), Some(at)) => now.saturating_sub(at) >= RELEASE_DEBOUNCE_MS,
+                    _ => true,
+                };
+                if settled {
+                    fired.push(i);
+                }
+            } else if !down && self.held[i] {
+                self.released_at[i] = now_ms;
             }
-            self.held[i] = now;
+            self.held[i] = down;
         }
         fired
     }
@@ -480,5 +561,42 @@ mod tests {
     #[test]
     fn unavailable_is_all_up() {
         assert!(Key::ALL.iter().all(|&k| !Unavailable.is_down(k)));
+    }
+
+    #[test]
+    fn short_releases_are_not_presses() {
+        let mut h = Hotkeys::new();
+        let a = h.add(Some(Chord::new(Key::F5)));
+        let ks = Fake::default();
+        ks.set(&[Key::F5]);
+        assert_eq!(h.poll_at(&ks, 1000), vec![a]);
+        ks.set(&[]);
+        assert!(h.poll_at(&ks, 1010).is_empty());
+        ks.set(&[Key::F5]);
+        assert!(h.poll_at(&ks, 1010 + RELEASE_DEBOUNCE_MS - 1).is_empty(), "a blip, not a press");
+        ks.set(&[]);
+        assert!(h.poll_at(&ks, 1100).is_empty());
+        ks.set(&[Key::F5]);
+        assert_eq!(h.poll_at(&ks, 1100 + RELEASE_DEBOUNCE_MS), vec![a], "a real second press");
+    }
+
+    #[test]
+    fn every_key_press_once_with_debounce() {
+        let mut p = KeyPresses::new();
+        let ks = Fake::default();
+        ks.set(&[Key::F4]);
+        p.sync(&ks);
+        assert!(p.poll(&ks, 0).is_empty(), "keys held when synced don't count");
+        ks.set(&[Key::F4, Key::Down]);
+        assert_eq!(p.poll(&ks, 10), vec![Key::Down]);
+        assert!(p.poll(&ks, 20).is_empty(), "held: once");
+        ks.set(&[]);
+        assert!(p.poll(&ks, 30).is_empty());
+        ks.set(&[Key::Down]);
+        assert!(p.poll(&ks, 30 + RELEASE_DEBOUNCE_MS - 1).is_empty(), "a blip");
+        ks.set(&[]);
+        p.poll(&ks, 200);
+        ks.set(&[Key::Down, Key::A]);
+        assert_eq!(p.poll(&ks, 200 + RELEASE_DEBOUNCE_MS), vec![Key::Down, Key::A], "in Key::ALL order");
     }
 }

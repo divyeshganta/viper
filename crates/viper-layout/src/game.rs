@@ -79,6 +79,122 @@ site!(
     VEHICLE_FROM_ID, 0x00BC_0170, [0x81 0xf9 0xff 0xff 0x01 0x00 0x75 0x03 0x31 0xc0 0xc3 0x48 0x8b 0x15 0x46 0xe7 0xff 0x09]);
 pub const VEHICLE_POOL: u32 = 0x0ABB_E8C8;
 
+site!(
+    /// `u64 VehicleModels_HashAt(u32 n)`, the model hash of the n-th vehicle model:
+    /// `mov rdx, [rip+X]` where X ([`VEHICLE_MODEL_POOL`]) holds the vehicle model pool.
+    VEHICLE_MODEL_HASH_AT, 0x04AA_C670, [0x56 0x57 0x48 0x8b 0x15 0xc7 0xd5 0xa0 0x05 0x31 0xc0 0x39 0x4a 0x10 0x76 0x7a 0x44 0x8b 0x42 0x0c 0x45 0x85 0xc0 0x74]);
+/// The pool of every vehicle model the game defines, loaded or not (the [`pool`] layout; each slot
+/// is a vehicle model info, which is also its archetype).
+pub const VEHICLE_MODEL_POOL: u32 = 0x0A4B_9C40;
+
+/// Vehicle model info (an archetype; see [`archetype`] for the hash and type).
+pub mod vehicle_model {
+    /// u32 text label of the display name (`gameName`), as shown when entering the vehicle.
+    pub const NAME_LABEL: usize = 0x118;
+    /// u32 text label of the manufacturer (`vehicleMakeName`).
+    pub const MAKE_LABEL: usize = 0x11C;
+}
+
+site!(
+    /// `const char* Text_GetString(u32 label, bool emptyIfMissing)`: the UTF-8 text for a label in
+    /// the player's language, from the loaded text blocks. Takes its own lock; copy the result at
+    /// once (a block can unload).
+    TEXT_GET_STRING, 0x010F_BF80, [0x48 0x83 0xec 0x28 0x41 0x89 0xd0 0x89 0xca 0x48 0x8d 0x4c 0x24 0x20 0x48 0xb8 0x00 0x00 0x00 0x00 0xff 0xff 0xff 0xff]);
+
+// =================================================================================================
+// The game's UI (Scaleform): showing a mod's own movie, drawn by the game's UI pass
+// =================================================================================================
+
+/// The Scaleform movie store object (a game global). Checked at run time through its vtable.
+pub const SCALEFORM_STORE: u32 = 0x0AB4_2F70;
+pub const SCALEFORM_STORE_VTABLE: u32 = 0x0656_89A0;
+pub mod scaleform_store {
+    /// `u32` index base of the store's slots in the streaming module table.
+    pub const MODULE_BASE: usize = 8;
+    /// The movie loader (`*(store + LOADER)`): loader impl at +8, its flags at +24.
+    pub const LOADER: usize = 184;
+    pub const LOADER_IMPL: usize = 8;
+    pub const LOADER_FLAGS: usize = 24;
+    /// In a store entry: the MovieDef.
+    pub const ENTRY_MOVIE_DEF: usize = 8;
+    /// Slot index bits of a slot id.
+    pub const SLOT_INDEX_MASK: u32 = 0x3F_FFFF;
+    /// A movie reference's request word with these bits set reads as "loaded" without streaming.
+    pub const REQUEST_LOADED: u32 = 0x5000_0000;
+}
+site!(
+    /// `MovieDef* GFxLoaderImpl_CreateMovieByUrl(LoaderImpl*, u32 flags, const char* url)`; accepts
+    /// `memory:$<ptr>,<len>,0:<name>` URLs (uncompressed SWF/GFX).
+    GFX_CREATE_MOVIE, 0x05A9_9D30, [0x4d 0x85 0xc0 0x74 0x1d 0x41 0x80 0x38 0x00 0x74 0x17 0x48 0x85 0xc9 0x74 0x12 0x89 0xd0 0x4c 0x89 0xc2 0x0d 0x01 0x00]);
+site!(
+    /// `char* MemoryUrl_Format(char* out, u32 outSize, const void* data, i32 len, u8 flag, const char* name)`:
+    /// formats `memory:$%p,%d,%d:%s` the way the game's movie store does (flag 0).
+    MEMORY_URL, 0x014E_7EB0, [0x41 0x57 0x41 0x56 0x56 0x57 0x55 0x53 0x48 0x83 0xec 0x38 0x4c 0x8b 0xbc 0x24 0x98 0x00 0x00 0x00 0x40 0x8a 0xac 0x24]);
+site!(
+    /// `u32* ScaleformStore_AddSlot(store, u32* outSlot, u32 nameHash, u64 0)` (store vtable slot 28).
+    SCALEFORM_STORE_ADD_SLOT, 0x0198_D1D0, [0x56 0x57 0x53 0x48 0x83 0xec 0x20 0x4c 0x89 0xce 0x48 0x89 0xd7 0x48 0x89 0xcb 0xe8 0x2b 0x00 0x00 0x00 0x8b 0x17 0x48]);
+site!(
+    /// `Entry* ScaleformStore_GetEntry(store, u32 slot)`.
+    SCALEFORM_STORE_ENTRY, 0x0003_B530, [0x81 0xe2 0xff 0xff 0x3f 0x00 0x41 0xb8 0xff 0xff 0xff 0xff 0x48 0x8b 0x41 0x60 0x81 0xfa 0xff 0xff 0x3f 0x00 0x44 0x0f]);
+site!(
+    /// `u32 atHash32_NsRegister(u32 namespace, const char*)`; movie names use namespace 1.
+    HASH32_NS, 0x04FC_1290, [0x41 0x57 0x41 0x56 0x41 0x55 0x41 0x54 0x56 0x57 0x55 0x53 0x48 0x83 0xec 0x68 0xc5 0xf9 0x7f 0x74 0x24 0x50 0x49 0x89]);
+site!(
+    /// `void* GameAlloc(usize size)` (16-aligned; free with [`GAME_FREE`]).
+    GAME_ALLOC, 0x04F9_7130, [0xba 0x10 0x00 0x00 0x00 0xe9 0x36 0x50 0xe0 0xff]);
+site!(
+    /// `View* SfMovieView_ctor(View* mem, const RefPair* {MovieRef*, 0}, const ViewParams*)`.
+    SF_MOVIE_VIEW_CTOR, 0x0059_D520, [0x56 0x57 0x53 0x48 0x83 0xec 0x20 0x48 0x8d 0x05 0xd2 0xb3 0xfc 0x05 0x48 0xc7 0x41 0x08 0xff 0xff 0xff 0xff 0xc7 0x41]);
+pub mod movie_view {
+    pub const SIZE: usize = 4352;
+    /// `u32` state: 1 once the movie has run its first frame (ActionScript calls only then).
+    pub const STATE: usize = 208;
+    pub const STATE_READY: u32 = 1;
+    /// `*(*(view + MOVIE) + ROOT)` is the ActionScript root object.
+    pub const MOVIE: usize = 192;
+    pub const ROOT: usize = 24;
+    /// The root's vtable slot of `bool Invoke(root, const char* path, Value* result, const Value* args, u32 n)`.
+    pub const VT_INVOKE: usize = 456;
+    /// View request: float pos[4], size[2], scale[2], u32 hash, flags, 0, 1, 1.
+    pub const PARAMS_SIZE: usize = 52;
+    pub const PARAMS_FLAGS: u32 = 6;
+    /// GFx value: two all-ones qwords, object interface (0), u32 type, data.
+    pub const VALUE_SIZE: usize = 48;
+    pub const VALUE_NULL: u32 = 1;
+    pub const VALUE_BOOL: u32 = 2;
+    pub const VALUE_INT: u32 = 3;
+    pub const VALUE_STRING: u32 = 6;
+}
+site!(
+    /// `void UIScene_ctor(Scene* mem, ctx, const u32* id, u8 kind)`; kind 2 = drawn by the layer passes.
+    UI_SCENE_CTOR, 0x01CB_FCD0, [0x41 0x56 0x56 0x57 0x53 0x48 0x83 0xec 0x38 0x48 0x8d 0x05 0xf0 0xf8 0x64 0x04 0x48 0xc7 0x41 0x08 0xff 0xff 0xff 0xff]);
+site!(
+    /// `bool UISceneMgr_AddScene(mgr, scene)`: appended scenes are advanced and drawn every frame.
+    UI_SCENE_ADD, 0x01B1_7990, [0x41 0x57 0x41 0x56 0x41 0x55 0x41 0x54 0x56 0x57 0x55 0x53 0x48 0x83 0xec 0x58 0xc5 0xf9 0x7f 0x74 0x24 0x40 0x48 0x8d]);
+site!(
+    /// `Scene* UISceneMgr_FindSceneById(mgr, u32 id)`: `mgr + UI_SCENE_MGR_NONE` if there's none.
+    UI_SCENE_FIND, 0x05A3_5620, [0x56 0x57 0x48 0x83 0xec 0x28 0x48 0x89 0xcf 0x8b 0x49 0x08 0x41 0x89 0xd0 0x48 0x8b 0x77 0x10 0x48 0x89 0xf2 0xe8 0xe5]);
+site!(
+    /// `void UIScene_SetMovieView(scene, view)` (under the scene's lock).
+    UI_SCENE_SET_VIEW, 0x0059_CAB0, [0x56 0x57 0x48 0x83 0xec 0x28 0x48 0x89 0x91 0x28 0x13 0x00 0x00 0x48 0x85 0xd2 0x74 0x3d 0x48 0x8b 0x41 0x08 0x48 0x83]);
+site!(
+    /// `void UISceneMgr_DestroySceneById(u32 id)`: `mov rsi, [rip+X]` where X ([`UI_SCENE_MGR`]) holds
+    /// the UI scene manager.
+    UI_SCENE_DESTROY, 0x0404_2C90, [0x56 0x48 0x83 0xec 0x30 0x48 0x8b 0x35 0x04 0x7f 0x95 0x05 0x48 0x85 0xf6 0x75 0x06]);
+pub const UI_SCENE_MGR: u32 = 0x0999_ABA0;
+pub mod ui_scene {
+    pub const SIZE: usize = 4944;
+    /// In the manager: the context `UIScene_ctor` takes, and the "no such scene" sentinel offset.
+    pub const MGR_CTX: usize = 5112;
+    pub const MGR_NONE: usize = 168;
+    /// `u32` draw layer; layer 0 is advanced and drawn every frame.
+    pub const LAYER: usize = 4900;
+    pub const KIND_LAYERED: u8 = 2;
+    /// Scene vtable slots of its recursive lock.
+    pub const VT_LOCK: usize = 8;
+    pub const VT_UNLOCK: usize = 16;
+}
+
 /// Entity pool object (peds and vehicles share the layout).
 pub mod pool {
     pub const STORAGE: usize = 0x00;
@@ -257,6 +373,28 @@ pub const SEAT_DRIVER: u32 = 0;
 pub const SET_IN_VEHICLE_WARP: u64 = 0x10;
 
 site!(
+    /// `void Ped_SetDamageMultiplier(CPed*, int type, float mult)` (`mult` in xmm2): what the
+    /// game's damage-proofs script command runs. Creates the ped's multiplier block (all 1.0) if it
+    /// has none, then stores one of the [`damage::TYPES`] values. Every damage event is scaled by
+    /// its type's value, and dropped entirely (no health loss, hit reaction or death) below 1e-6.
+    PED_SET_DAMAGE_MULTIPLIER, 0x04BE_3640, [0x56 0x48 0x83 0xec 0x30 0xc5 0xf8 0x29 0x74 0x24 0x20 0xc5 0xf8 0x28 0xf2 0x89 0xd6 0xe8 0x5a 0x9f 0xff 0xff 0x48 0x85]);
+site!(
+    /// `PedComponent32* (u32 entityId)`: +[`damage::MULTIPLIERS`] points at the ped's damage
+    /// multiplier block (null until one is set).
+    PED_COMPONENT_32, 0x04ED_A820, [0x89 0xc8 0x25 0x00 0x00 0x3e 0x00 0x3d 0x00 0x00 0x06 0x00 0x75 0x3a 0x81 0xe1 0xff 0xff 0x01 0x00 0x0f 0xaf 0x0d 0x91]);
+
+/// Per-ped damage multipliers.
+pub mod damage {
+    /// In ped component 32: the multiplier block pointer.
+    pub const MULTIPLIERS: usize = 0x110;
+    /// In the block: `f32` for type `t` at `FIRST + STRIDE * t`.
+    pub const FIRST: usize = 0xE4;
+    pub const STRIDE: usize = 12;
+    /// How many damage types there are.
+    pub const TYPES: usize = 19;
+}
+
+site!(
     /// `PedComponent51* (u32 entityId)`: +[`PED_VEHICLE_INFO`] points at the ped's in-vehicle info.
     PED_COMPONENT_51, 0x04DA_6540, [0x89 0xc8 0x25 0x00 0x00 0x3e 0x00 0x3d 0x00 0x00 0x06 0x00 0x75 0x3a]);
 pub const PED_VEHICLE_INFO: usize = 0x1080;
@@ -280,7 +418,22 @@ site!(
     /// `void EntityToScriptHandle(CEntity*, Handle16* out, int mode)`; natives use mode 2.
     ENTITY_TO_SCRIPT_HANDLE, 0x002A_6520, [0x41 0x56 0x56 0x57 0x53 0x48 0x83 0xec 0x38 0xc5 0xf8 0x57 0xc0 0x48 0x89 0xd6]);
 site!(
-    /// `WeaponInfo* WeaponInfo_FindByHash(u32 joaat)`; null for an unknown weapon.
+    /// `Rec* ItemDefRegistry_FindByHash(registry, u32 joaat)`: every item the game defines, loaded
+    /// or not. `rec + ITEMDEF_REC_TYPE` is the item type ([`ITEM_TYPE_WEAPON`] for weapons).
+    ITEMDEF_FIND, 0x00B1_ED80, [0x56 0x57 0x48 0x83 0xec 0x28 0x89 0xd6 0x48 0x89 0xcf 0xe8 0x80 0xfb 0xe1 0xff]);
+site!(
+    /// `mov rax, [rip+X]` in `ItemDef_GetPlacementRule`: X ([`ITEMDEF_REGISTRY`]) holds the item
+    /// definition registry.
+    ITEMDEF_REGISTRY_READ, 0x0333_9ED9, [0x48 0x8b 0x05 0xc0 0xd6 0x87 0x07]);
+pub const ITEMDEF_REGISTRY: u32 = 0x0ABB_75A0;
+/// In an item-definition record: the item's name hash (u32) and its type hash (u32).
+pub const ITEMDEF_REC_HASH: usize = 0x08;
+pub const ITEMDEF_REC_TYPE: usize = 0x10;
+/// `joaat("weapon")`, the item type of weapons.
+pub const ITEM_TYPE_WEAPON: u32 = 0xE68A_4A98;
+site!(
+    /// `WeaponInfo* WeaponInfo_FindByHash(u32 joaat)`. Only weapons whose info has been loaded are
+    /// found, so it doesn't tell whether the game has a weapon; use [`ITEMDEF_FIND`] for that.
     WEAPON_INFO_FIND, 0x0008_1790, [0x41 0x57 0x41 0x56 0x41 0x54 0x56 0x57 0x53 0x48 0x83 0xec 0x28 0x85 0xc9 0x0f]);
 site!(
     /// `Inventory* Inventory_Get(u32 entityId)`; null if the ped has none.
@@ -442,8 +595,12 @@ pub const SUPPORTED: Build = Build {
         SET_PED_IN_VEHICLE,
         PED_COMPONENT_51,
         PED_COMPONENT_71,
+        PED_SET_DAMAGE_MULTIPLIER,
+        PED_COMPONENT_32,
         ENTITY_TO_SCRIPT_HANDLE,
         WEAPON_INFO_FIND,
+        ITEMDEF_FIND,
+        ITEMDEF_REGISTRY_READ,
         INVENTORY_GET,
         INV_ADD_WEAPON,
         INV_FIND_ITEM_BY_DEF,
@@ -461,6 +618,20 @@ pub const SUPPORTED: Build = Build {
         WANTED_LEVEL_READ,
         WANTED_IGNORE_READ,
         CHEAT_SPAWN_VEHICLE,
+        VEHICLE_MODEL_HASH_AT,
+        TEXT_GET_STRING,
+        GFX_CREATE_MOVIE,
+        MEMORY_URL,
+        SCALEFORM_STORE_ADD_SLOT,
+        SCALEFORM_STORE_ENTRY,
+        HASH32_NS,
+        GAME_ALLOC,
+        SF_MOVIE_VIEW_CTOR,
+        UI_SCENE_CTOR,
+        UI_SCENE_ADD,
+        UI_SCENE_FIND,
+        UI_SCENE_SET_VIEW,
+        UI_SCENE_DESTROY,
     ],
     vtable_slots: &[
         VtableSlot {

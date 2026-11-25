@@ -141,6 +141,8 @@ pub unsafe fn set_ped_heading(ped: usize, h: f32) {
 pub enum Pool {
     Peds,
     Vehicles,
+    /// Vehicle model infos (not entities: slots hold no generation that matters).
+    VehicleModels,
 }
 
 impl Pool {
@@ -148,6 +150,7 @@ impl Pool {
         match self {
             Pool::Peds => g::PED_POOL,
             Pool::Vehicles => g::VEHICLE_POOL,
+            Pool::VehicleModels => g::VEHICLE_MODEL_POOL,
         }
     }
 
@@ -206,7 +209,85 @@ impl Pool {
     }
 }
 
+// --- Damage ----------------------------------------------------------------------------------------------
+
+/// The ped's damage multipliers, or `None` if it has none set (all 1.0).
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn damage_multipliers(ped: usize) -> Option<[f32; g::damage::TYPES]> {
+    let comp = game_fn!(g::PED_COMPONENT_32, fn(u32) -> usize)(entity_id(ped));
+    if comp == 0 {
+        return None;
+    }
+    let block = rd::<usize>(comp + g::damage::MULTIPLIERS);
+    if block == 0 {
+        return None;
+    }
+    let mut out = [1.0; g::damage::TYPES];
+    for (t, v) in out.iter_mut().enumerate() {
+        *v = rd::<f32>(block + g::damage::FIRST + g::damage::STRIDE * t);
+    }
+    Some(out)
+}
+
+/// Sets the ped's damage multiplier for each damage type.
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn set_damage_multipliers(ped: usize, values: &[f32; g::damage::TYPES]) {
+    let set = game_fn!(g::PED_SET_DAMAGE_MULTIPLIER, fn(usize, i32, f32));
+    for (t, &v) in values.iter().enumerate() {
+        set(ped, t as i32, v);
+    }
+}
+
 // --- Models ----------------------------------------------------------------------------------------------
+
+/// A vehicle model the game defines: its hash and the text labels of its name and make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VehicleModelEntry {
+    pub hash: u64,
+    pub name_label: u32,
+    pub make_label: u32,
+}
+
+/// Every vehicle model the game defines, whether or not it is streamed in. Walk it on the thread
+/// that runs actions (the pool has no lock; it only changes while content loads).
+pub fn vehicle_models() -> Vec<VehicleModelEntry> {
+    Pool::VehicleModels
+        .live()
+        .into_iter()
+        .filter_map(|mi| unsafe {
+            if rd::<u8>(mi + archetype::MODEL_TYPE) & archetype::MODEL_TYPE_MASK != archetype::TYPE_VEHICLE {
+                return None;
+            }
+            Some(VehicleModelEntry {
+                hash: rd::<u64>(mi + archetype::MODEL_HASH),
+                name_label: rd::<u32>(mi + g::vehicle_model::NAME_LABEL),
+                make_label: rd::<u32>(mi + g::vehicle_model::MAKE_LABEL),
+            })
+        })
+        .collect()
+}
+
+/// The text for a label in the player's language, or `None` if no loaded text block has it.
+pub fn text(label: u32) -> Option<alloc::string::String> {
+    const MAX: usize = 512;
+    let p = game_fn!(g::TEXT_GET_STRING, fn(u32, u8) -> *const u8)(label, 1);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: a NUL-terminated string in a loaded text block; copied at once, bounded.
+    let bytes = unsafe {
+        let mut n = 0;
+        while n < MAX && *p.add(n) != 0 {
+            n += 1;
+        }
+        core::slice::from_raw_parts(p, n)
+    };
+    (!bytes.is_empty()).then(|| alloc::string::String::from_utf8_lossy(bytes).into_owned())
+}
 
 /// What a model hash resolves to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,9 +448,16 @@ pub unsafe fn seat_ped(ped: usize, veh: usize, seat: u32) -> bool {
 
 // --- Weapons -------------------------------------------------------------------------------------------
 
-/// Whether the game knows a weapon (by its joaat name hash).
+/// Whether the game defines a weapon (by its joaat name hash), whether or not its data is loaded.
 pub fn weapon_exists(hash: u32) -> bool {
-    game_fn!(g::WEAPON_INFO_FIND, fn(u32) -> usize)(hash) != 0
+    // SAFETY: the registry global is pinned by a verified read site.
+    let registry = unsafe { rd::<usize>(game_addr(g::ITEMDEF_REGISTRY)) };
+    if registry == 0 {
+        return false;
+    }
+    let rec = game_fn!(g::ITEMDEF_FIND, fn(usize, u32) -> usize)(registry, hash);
+    // SAFETY: a record the game returned.
+    rec != 0 && unsafe { rd::<u32>(rec + g::ITEMDEF_REC_TYPE) } == g::ITEM_TYPE_WEAPON
 }
 
 /// The 16-byte handle the game's script functions take for an entity.

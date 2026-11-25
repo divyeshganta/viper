@@ -16,12 +16,17 @@ use core::cell::{RefCell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use viper_rt::config::{Config, Settings};
-use viper_rt::keys::{self, Hotkeys};
+use viper_rt::keys::{self, Hotkeys, Key, KeyPresses, KeyState};
+use viper_rt::ui;
 use viper_rt::layout::Link;
 use viper_rt::{link, log, sys};
 
 use crate::game::State;
+use crate::menu::{Event, Input, Menu, MenuHandler, Row, RowKind, View};
 use crate::{Error, Game, Mod};
+
+/// The menu movie (see `menu/Menu.hx`).
+static MENU_MOVIE: &[u8] = include_bytes!("../menu/menu.gfx");
 
 const CONFIG_FILE: &str = "viper.toml";
 const LOG_FILE: &str = "viper.log";
@@ -97,6 +102,7 @@ struct Runtime {
     state: RefCell<State>,
     /// Actions waiting for a model: `(action index, first attempt ms)`.
     retries: Vec<(usize, u64)>,
+    menu: Option<MenuRuntime>,
 }
 
 enum Phase {
@@ -183,6 +189,8 @@ fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
     }
     let home = sys::thread_id();
     crate::log!("running actions on thread {home} (the thread of the first cheat-input call)");
+    let mut m = m;
+    let menu = m.menu.take();
     Phase::Running(Box::new(Runtime {
         m,
         hotkeys,
@@ -190,6 +198,16 @@ fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
         gate: ThreadGate::new(home),
         state: RefCell::new(State::default()),
         retries: Vec::new(),
+        menu: menu.map(|(index, handler)| MenuRuntime {
+            index,
+            handler,
+            menu: Menu::new(),
+            presses: KeyPresses::new(),
+            queued: Vec::new(),
+            movie: None,
+            failed: false,
+            shown: None,
+        }),
     }))
 }
 
@@ -197,7 +215,17 @@ impl Runtime {
     fn step(&mut self, now: u64) {
         // Reading the key table is safe on any thread; edges are tracked here, so it doesn't matter
         // how often the handler runs per keyboard update.
-        let fired = self.hotkeys.poll(&keys::read_game_keyboard());
+        let table = keys::read_game_keyboard();
+        let mut fired = self.hotkeys.poll_at(&table, now);
+        if let Some(mr) = &mut self.menu {
+            if mr.menu.is_open() {
+                // The menu takes the keyboard: collect its presses (on any thread), and let only the
+                // menu's own key through as a hotkey.
+                let shift = table.is_down(Key::Shift);
+                mr.queued.extend(mr.presses.poll(&table, now).into_iter().map(|k| (k, shift)));
+                fired.retain(|&i| i == mr.index);
+            }
+        }
         let thread = sys::thread_id();
         let (admit, dropped) = self.gate.admit(thread, now, fired);
         if dropped > 0 {
@@ -218,11 +246,56 @@ impl Runtime {
         for (i, since) in retries {
             self.run(i, since, now);
         }
+        let menu_index = self.menu.as_ref().map(|mr| mr.index);
         for i in run {
-            if !self.retries.iter().any(|&(r, _)| r == i) {
+            if Some(i) == menu_index {
+                self.toggle_menu(now);
+            } else if self.menu.as_ref().is_some_and(|mr| mr.menu.is_open()) {
+                // A press queued before the menu opened.
+            } else if !self.retries.iter().any(|&(r, _)| r == i) {
                 self.run(i, now, now);
             }
         }
+        self.drive_menu(now);
+    }
+
+    fn toggle_menu(&mut self, now: u64) {
+        let Some(mr) = &mut self.menu else { return };
+        if mr.menu.is_open() {
+            mr.menu.close();
+            return;
+        }
+        let game = Game::new(&self.state, now);
+        match mr.handler.open(&game) {
+            Ok(page) => {
+                mr.menu.open(page);
+                mr.presses.sync(&keys::read_game_keyboard());
+                mr.queued.clear();
+            }
+            Err(e) => crate::log!("menu: can't open: {e}"),
+        }
+    }
+
+    /// Applies the menu's queued key presses and shows the result.
+    fn drive_menu(&mut self, now: u64) {
+        let Some(mr) = &mut self.menu else { return };
+        let MenuRuntime { handler, menu, queued, .. } = mr;
+        for (key, shift) in core::mem::take(queued) {
+            let Some(input) = Input::from_key(key, shift) else { continue };
+            match menu.input(input) {
+                None | Some(Event::Closed) => {}
+                Some(event) => {
+                    let game = Game::new(&self.state, now);
+                    if let Err(e) = handler.event(&game, menu, event) {
+                        crate::log!("menu: {e}");
+                    }
+                }
+            }
+            if !menu.is_open() {
+                break;
+            }
+        }
+        mr.render();
     }
 
     /// Runs action `i`, first attempted at `since`.
@@ -245,6 +318,100 @@ impl Runtime {
             Err(e) => crate::log!("action `{}` failed: {e}", a.name),
         }
     }
+}
+
+/// A mod's menu while the game runs.
+struct MenuRuntime {
+    /// The index of the action that opens and closes it.
+    index: usize,
+    handler: Box<dyn MenuHandler>,
+    menu: Menu,
+    presses: KeyPresses,
+    /// Presses seen while open, `(key, shift held)`, applied on the home thread.
+    queued: Vec<(Key, bool)>,
+    movie: Option<ui::Movie>,
+    /// The movie couldn't be created; the menu works but isn't shown.
+    failed: bool,
+    /// What the movie shows now (`None`: hidden).
+    shown: Option<View>,
+}
+
+impl MenuRuntime {
+    /// Brings the movie up to date with the menu.
+    fn render(&mut self) {
+        let view = self.menu.view();
+        if view == self.shown || self.failed {
+            return;
+        }
+        if view.is_some() && self.movie.is_none() {
+            // SAFETY: on the home thread, inside the hook.
+            match unsafe { ui::Movie::create(MENU_MOVIE, "viper_menu") } {
+                Ok(m) => {
+                    crate::log!("menu: movie loaded");
+                    self.movie = Some(m);
+                }
+                Err(e) => {
+                    crate::log!("menu: can't be shown: {e}");
+                    self.failed = true;
+                    return;
+                }
+            }
+        }
+        let Some(movie) = &self.movie else { return };
+        let done = match &view {
+            Some(v) => {
+                let counter = alloc::format!("{}/{}", v.position, v.count);
+                let rows = encode_rows(&v.rows);
+                let highlighted = v.highlighted.map_or(-1, |h| h as i32);
+                movie.invoke(
+                    "root.viper_set",
+                    &[
+                        ui::Arg::Str(&v.title),
+                        v.search.as_deref().map_or(ui::Arg::Null, ui::Arg::Str),
+                        ui::Arg::Str(&counter),
+                        ui::Arg::Str(&rows),
+                        ui::Arg::Int(highlighted),
+                        ui::Arg::Str(&v.description),
+                    ],
+                )
+            }
+            None => movie.invoke("root.viper_hide", &[]),
+        };
+        match done {
+            // Not ready yet (the game runs the movie's first frame first): try again next call.
+            None => {}
+            Some(ok) => {
+                if !ok {
+                    crate::log!("menu: the movie didn't take the update");
+                } else if self.shown.is_none() && view.is_some() {
+                    crate::log!("menu: shown");
+                }
+                self.shown = view;
+            }
+        }
+    }
+}
+
+/// The rows as the movie takes them: one per line, `kind \t label \t detail`.
+fn encode_rows(rows: &[Row]) -> String {
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let mut out = String::new();
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(match r.kind {
+            RowKind::Action => "a",
+            RowKind::Submenu => "s",
+            RowKind::Toggle(false) => "0",
+            RowKind::Toggle(true) => "1",
+        });
+        out.push('\t');
+        out.push_str(&clean(&r.label));
+        out.push('\t');
+        out.push_str(&clean(&r.detail));
+    }
+    out
 }
 
 #[cfg(test)]

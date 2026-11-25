@@ -12,19 +12,43 @@ use core::marker::PhantomData;
 use core::ops::Deref;
 
 use viper_rt::engine::{self, Pool, VehicleParams};
-use viper_rt::layout::game::{archetype, vehicle_params, SEAT_DRIVER, WANTED_MAX_LEVEL as MAX_WANTED_LEVEL};
+use viper_rt::layout::game::{archetype, damage, vehicle_params, SEAT_DRIVER, WANTED_MAX_LEVEL as MAX_WANTED_LEVEL};
 use viper_rt::math::{self, Vec3};
 
 use crate::{Error, Model, Result, Weapon};
 
 /// How long a given weapon may take to appear in the inventory before the draw is abandoned.
 const ARM_TIMEOUT_MS: u64 = 6000;
+/// How often invincibility is checked and re-applied if the game changed it.
+const INVINCIBLE_CHECK_MS: u64 = 1000;
+const NO_DAMAGE: [f32; damage::TYPES] = [0.0; damage::TYPES];
 
 /// Work that outlives one action: params the world still points at, weapons waiting to be drawn.
 #[derive(Default)]
 pub(crate) struct State {
     vehicle_params: Vec<(Box<VehicleParams>, u64)>,
     arming: Vec<Arming>,
+    invincible: Option<Invincible>,
+}
+
+/// Invincibility as set by a mod: kept on the player's current ped.
+struct Invincible {
+    ped: usize,
+    slot: u32,
+    /// The ped's multipliers before, restored when it is switched off.
+    saved: [f32; damage::TYPES],
+    checked: u64,
+}
+
+impl Invincible {
+    /// Starts it on `ped` (live), saving the ped's own multipliers.
+    unsafe fn apply(ped: usize, slot: u32, now: u64) -> Self {
+        let saved = engine::damage_multipliers(ped).unwrap_or([1.0; damage::TYPES]);
+        // Already all zero (e.g. switched on twice): restoring that would keep it on.
+        let saved = if saved == NO_DAMAGE { [1.0; damage::TYPES] } else { saved };
+        engine::set_damage_multipliers(ped, &NO_DAMAGE);
+        Self { ped, slot, saved, checked: now }
+    }
 }
 
 struct Arming {
@@ -37,6 +61,7 @@ struct Arming {
 impl State {
     /// Advances pending work. Called by the runtime on every hook call.
     pub(crate) fn service(&mut self, now: u64) {
+        self.keep_invincible(now);
         while let Some(i) = self
             .vehicle_params
             .iter()
@@ -71,6 +96,29 @@ impl State {
             }
             false
         });
+    }
+}
+
+impl State {
+    /// Keeps invincibility on the player: on a new player ped (after a death or a character change)
+    /// at once, and about once a second if something reset the multipliers.
+    fn keep_invincible(&mut self, now: u64) {
+        let Some(inv) = &mut self.invincible else { return };
+        let ped = engine::local_ped();
+        let Some(slot) = Pool::Peds.slot_of(ped) else { return };
+        // SAFETY: `slot_of` proved `ped` is a live ped.
+        unsafe {
+            if (ped, slot) != (inv.ped, inv.slot) {
+                *inv = Invincible::apply(ped, slot, now);
+                crate::log!("invincibility applied to the new player ped");
+            } else if now.saturating_sub(inv.checked) >= INVINCIBLE_CHECK_MS {
+                inv.checked = now;
+                if engine::damage_multipliers(ped) != Some(NO_DAMAGE) {
+                    engine::set_damage_multipliers(ped, &NO_DAMAGE);
+                    crate::log!("invincibility re-applied (the game had changed it)");
+                }
+            }
+        }
     }
 }
 
@@ -320,6 +368,41 @@ impl Player<'_> {
         } else {
             Err(Error::Refused("the player can't be seated"))
         }
+    }
+
+    /// Makes the player take no damage at all (`true`) or normal damage again (`false`).
+    ///
+    /// Every hit the game routes through its damage events (gunfire, melee, explosions, fire,
+    /// impacts, falls) is dropped: no health lost, no hit reaction, no death. It stays on across
+    /// deaths, character changes and missions that reset it (VIper re-applies it within a second)
+    /// until switched off, which restores the player's own damage settings. A few scripted kills
+    /// set the player dead directly and still work.
+    pub fn set_invincible(&self, on: bool) -> Result<()> {
+        let ped = self.live()?;
+        let mut state = self.state.borrow_mut();
+        // SAFETY: `live` checked the ped.
+        unsafe {
+            match (on, state.invincible.take()) {
+                (true, Some(inv)) if (inv.ped, inv.slot) == (ped, self.slot) => state.invincible = Some(inv),
+                (true, _) => state.invincible = Some(Invincible::apply(ped, self.slot, self.now)),
+                (false, Some(inv)) if (inv.ped, inv.slot) == (ped, self.slot) => {
+                    engine::set_damage_multipliers(ped, &inv.saved)
+                }
+                (false, _) => {
+                    if engine::damage_multipliers(ped) == Some(NO_DAMAGE) {
+                        engine::set_damage_multipliers(ped, &[1.0; damage::TYPES]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the player takes no damage (set with [`Player::set_invincible`], or by the game).
+    pub fn is_invincible(&self) -> Result<bool> {
+        let ped = self.live()?;
+        // SAFETY: `live` checked the ped.
+        Ok(unsafe { engine::damage_multipliers(ped) } == Some(NO_DAMAGE))
     }
 
     /// The current wanted level (0 = none, up to 6).

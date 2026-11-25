@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use viper_rt::config::{self, Config, SECTION_KEYS, SECTION_MOD};
 use viper_rt::keys::{parse_binding, Chord, Hotkeys};
 
+use crate::menu::MenuHandler;
 use crate::{Game, Result};
 
 pub(crate) type ActionFn = Box<dyn FnMut(&Game<'_>) -> Result<()>>;
@@ -20,6 +21,8 @@ pub(crate) struct Action {
 /// The registration handle `viper::register!` passes to the mod.
 pub struct Mod {
     pub(crate) actions: Vec<Action>,
+    /// The mod's menu: the index of its open/close action, and the handler.
+    pub(crate) menu: Option<(usize, Box<dyn MenuHandler>)>,
     config: Config,
     pub(crate) problems: Vec<String>,
 }
@@ -28,6 +31,7 @@ impl Mod {
     pub(crate) fn new(config: Config) -> Self {
         Self {
             actions: Vec::new(),
+            menu: None,
             config,
             problems: Vec::new(),
         }
@@ -46,6 +50,23 @@ impl Mod {
         F: FnMut(&Game<'_>) -> Result<()> + 'static,
     {
         self.add(name, Some(key.into()), Box::new(run))
+    }
+
+    /// Registers the mod's menu, opened and closed with `key` (rebindable as `[keys] menu = "..."`).
+    /// While it is open, the player's key presses go to the menu (arrows or numpad to move, Enter
+    /// to select, Backspace or Escape to go back, letters and digits to search) and no hotkey
+    /// action runs. One menu per mod.
+    pub fn menu(&mut self, key: impl Into<Chord>, handler: impl MenuHandler + 'static) -> &mut Self {
+        if self.menu.is_some() {
+            self.problems.push("a second menu was registered; keeping the first".to_string());
+            return self;
+        }
+        let before = self.actions.len();
+        self.add("menu", Some(key.into()), Box::new(|_| Ok(())));
+        if self.actions.len() > before {
+            self.menu = Some((before, Box::new(handler)));
+        }
+        self
     }
 
     /// Registers an action with no default hotkey; bind it in the config file.

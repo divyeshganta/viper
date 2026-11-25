@@ -32,12 +32,16 @@
 
 extern crate alloc;
 
+pub mod catalog;
+pub mod menu;
 mod error;
 mod game;
 mod ids;
 mod registry;
 mod runtime;
 
+pub use catalog::VehicleModel;
+pub use menu::{Menu, MenuHandler, Page, Row};
 pub use error::{Error, Result};
 pub use game::{Game, Ped, Player, Vehicle};
 pub use ids::{vehicle, Model, Weapon};

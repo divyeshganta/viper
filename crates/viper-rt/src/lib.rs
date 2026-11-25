@@ -28,5 +28,6 @@ pub mod link;
 pub mod log;
 pub mod math;
 pub mod sys;
+pub mod ui;
 
 pub use viper_layout as layout;
