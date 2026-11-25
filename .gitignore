@@ -1,0 +1,7 @@
+target/
+/dist
+*.log
+*.pdb
+.DS_Store
+.idea/
+.vscode/

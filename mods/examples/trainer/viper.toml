@@ -1,0 +1,23 @@
+# Example settings for the trainer. Put a viper.toml next to the patched game to override what
+# viper-patch embedded, or embed this one with `viper-patch ... --config viper.toml`.
+
+[viper]
+log_file = true
+# How long an action may wait for a model to stream in.
+model_wait_ms = 5000
+
+[keys]
+# Rebind any action: "F5", "Ctrl+Shift+K", "Numpad1", or "none".
+spawn_vehicle = "F5"
+give_weapons = "F6"
+clear_wanted = "F7"
+never_wanted = "F8"
+
+[mod]
+# The vehicle to spawn, as the game's 64-bit model hash. Without it the trainer copies the model
+# of the nearest vehicle (or uses the first model of the game's vehicle cheats). Models that aren't
+# loaded are spawned through the game's vehicle cheat, which counts as a cheat used.
+# vehicle = 0x0000000000000000
+# Weapons to give (comma-separated names) and the ammo for each.
+weapons = "WEAPON_PISTOL"
+ammo = 250

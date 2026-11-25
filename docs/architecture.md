@@ -1,0 +1,128 @@
+# Architecture
+
+VIper turns a mod crate into code that runs inside the game process, without a loader, an injector
+or any extra file the game has to find. The patcher links the mod into a copy of the game
+executable, so the patched executable runs under anything that runs the original.
+
+```
+ your game_scarlett_master.exe ─┐
+                                ├─► viper-patch ─► game_modded.exe (original + a .viper section)
+ your_mod.dll (viper SDK) ──────┘
+```
+
+## The mod image
+
+A mod is a `cdylib` built for `x86_64-pc-windows-msvc` with:
+
+* `#![no_std]` and `panic = "abort"`;
+* no entry point (`/NOENTRY`), no default libraries (`/NODEFAULTLIB`), relocations kept
+  (`/DYNAMICBASE`);
+* **no imports.** Every OS and CRT function the runtime uses (`malloc`, `memcpy`, `CreateFileW`,
+  `QueryPerformanceCounter`, ...) is one the game already imports. The runtime calls it through the
+  game's own import-address-table slot, whose address the patcher records. Whatever loads the game
+  fills those slots, so the mod needs nothing the game didn't.
+
+`viper::register!` emits the parts every mod image needs: the exported **link block**
+(`VIPER_LINK`), the exported **hook entry** (`viper_input_hook`), the global allocator (the game's
+CRT heap), the panic handler (log, then abort), and the few C symbols a freestanding Windows image
+must define (`memcpy` and friends forwarding to the game's, `__chkstk`, `_fltused`).
+
+## The link block
+
+Defined in `viper-layout` (`Link`, magic `VIPRLNK1`, `ABI_VERSION`). The patcher fills it:
+
+| Field | Meaning |
+|---|---|
+| `game_base` | The game's base address (a relocated pointer, so correct under ASLR) |
+| `hook_resume` | Where the hooked game code continues after the runtime (relocated) |
+| `imports[i]` | Address of the game's IAT slot for `IMPORTS[i]` (relocated) |
+| `payload_rva`, `payload_size` | Where the mod image sits in the game image |
+| `game_timestamp` | The patched executable's timestamp, for the log |
+| `config` | Embedded `viper.toml` text (up to 4 KiB) |
+
+## What the patcher does
+
+`viper-patch` (`crates/viper-patch/src/lib.rs`):
+
+1. **Refuses anything but the supported build.** It checks the headers (timestamp, image size,
+   base), then the signature bytes at every game address the runtime uses, and the vtable slots it
+   calls through (`viper_layout::Build::verify`). A mismatch names the site and the bytes found.
+2. Resolves each borrowed import to the game's IAT slot.
+3. Maps the mod DLL into a new `.viper` section after the image and applies its relocations for the
+   game's preferred base.
+4. Fills the link block.
+5. Rebuilds the base relocation table (the game's entries, the mod's, and the link block's
+   pointers) and the exception table (the game's entries, then the mod's, rebased) inside `.viper`
+   and points the data directories at them. ASLR and stack unwinding keep working through mod code.
+6. Hooks the build's **input dispatch site**. VIper hooks the game's cheat-input handler
+   (`Cheat_ProcessPadInput`) to run trainer actions. Its first 7 bytes
+   (`push rsi; push rdi; push rbx; sub rsp, 0x30`) are whole, position-independent instructions: the
+   patcher copies them into a **trampoline** in `.viper` that ends with a jump back to the 8th byte,
+   writes a `jmp` to the hook entry over them, and makes the trampoline `hook_resume`. The
+   trampoline repeats the handler's prologue at the same offsets, so the handler's own unwind data
+   is registered for it. (The layout also supports hooking a `call`/`jmp rel32` by retargeting it.)
+7. Recomputes the PE checksum and re-reads the output to check every promise above.
+
+The input file is never written.
+
+## At run time
+
+The hook entry is a short assembly stub. It saves the argument registers (`rcx`, `rdx`, `r8`, `r9`,
+`xmm0`–`xmm3`), calls the dispatcher, restores them, and jumps to `hook_resume` (the trampoline), so
+the dispatcher runs first and the cheat-input handler then runs exactly as it would have. It has
+proper unwind data.
+
+The dispatcher (`crates/viper/src/runtime.rs`):
+
+* **First call:** records the link block, reads the embedded config and then `viper.toml` next to
+  the game, opens `viper.log`, calls the mod's registration function, applies hotkey overrides from
+  `[keys]` and logs every binding and every config problem.
+* **Every call:** copies the current half of the game's double-buffered keyboard table (256 bytes
+  indexed by virtual-key code, `0x80` = down) and detects presses against VIper's own previous
+  state, so a binding fires once per press however often the handler runs per keyboard update.
+  Then, on the home thread (below), it advances pending work (cleanup of vehicle creation
+  parameters the world still references, weapons waiting to appear in the inventory before they
+  are drawn), re-runs actions waiting for a model, and runs the actions whose hotkeys were pressed.
+
+**Threads.** The game runs the cheat-input handler as a job, and which thread runs it is not
+confirmed. The dispatcher records the thread of its first call (the *home* thread) and calls into
+the engine only there. A press seen on another thread is queued and runs on the next call from the
+home thread (or is dropped after 2 s); each new thread id is logged once. Only one thread is inside
+the dispatcher at a time, and it refuses re-entry.
+
+## Safety model
+
+* `Game` can only be created by the dispatcher, is neither `Send` nor `Sync`, and is lent to an
+  action for the duration of one call. Handles (`Player`, `Ped`, `Vehicle`) borrow from it, so they
+  can't be kept between actions.
+* A handle stores the entity's pool slot and generation; every method re-checks it and returns
+  `Error::EntityGone` if the entity was destroyed.
+* The raw engine calls (`viper_rt::engine`) only call addresses whose bytes the patcher verified.
+  A feature whose address is a placeholder in a build reports `Error::Unsupported` instead of
+  guessing (none are, in the supported build).
+
+## Crates
+
+| Crate | `no_std` | Host-tested |
+|---|---|---|
+| `viper-layout`: build description, link ABI, `Build::verify` | yes | verification against fake images, ABI layout, table consistency |
+| `viper-rt`: sys, log, config, keys, hash, math, engine | yes (+ `alloc`) | config parsing, key names and chords, the keyboard table, press detection, name hashing, math |
+| `viper`: the SDK and dispatcher | yes (+ `alloc`) | registration, hotkey overrides and conflicts, mod settings, ids, thread gating |
+| `viper-patch`: PE handling, patching, CLI | no | full patch of a synthetic game image (branch and prologue hooks) with a synthetic mod and with the built example mod; refusals; the supported build when `VIPER_GAME_EXE` is set |
+
+## To confirm in the game
+
+Everything below is checked against the executable's bytes, not yet observed in the game:
+
+* **The handler's thread.** `viper.log` names the home thread and any other thread the handler ran
+  on. If it always runs on one thread, confirm that thread is the game's main thread (for example
+  by breaking in the hook and comparing with the thread that runs the game's update). If it moves
+  between threads, or isn't the main thread, actions should be handed to the main thread instead
+  (the handler's own effects go through the game's deferred queue, which is the natural route).
+* **Keyboard input.** The table is filled from GameInput keyboard readings; if the platform running
+  the game provides none, it stays zero and no hotkey fires. Left/right modifier codes are read
+  alongside the generic ones; with NumLock off the game maps the navigation keys to numpad codes.
+* **Wanted level.** Raising the level does nothing while crimes are ignored, and is gated by a
+  check on the ped that is believed to be "is a player". Whether police already on the scene react
+  to a player with "never wanted" on has not been seen.
+* **The vehicle cheat.** It creates the vehicle asynchronously and needs 5 free vehicle-pool slots.
