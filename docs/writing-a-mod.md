@@ -66,11 +66,28 @@ fn register(m: &mut Mod) {
 ```
 
 Build with `cargo build --release` in the mod's folder (or `./build.sh path/to/my-mod` from the
-VIper checkout), then link it into your copy of the game:
+VIper checkout), then **copy the DLL into the `mods` folder** in the game folder:
+
+```
+<game folder>/
+  game_scarlett_master.exe
+  mods/
+    viper_trainer.dll
+    my_mod.dll
+    my_mod.toml          (optional: settings embedded with my_mod.dll)
+```
+
+The next time VIper starts the game it links every DLL in `mods` into the patched executable, in
+file-name order, and chains them: each mod sees every hook call, one after another. Deleting a DLL
+removes the mod. With no DLL in `mods`, the trainer built into VIper is linked instead. To link one
+mod by hand:
 
 ```sh
 dist/viper-patch game_scarlett_master.exe -o game_modded.exe --mod path/to/my_mod.dll
 ```
+
+`viper mods` lists what is in the folder. Mods sharing a hotkey all run on it, so give yours
+defaults that the mods you expect it next to don't use, and let players rebind them.
 
 `#![no_std]` is required: there is no Rust standard library inside the game. `alloc` works
 (`extern crate alloc;` for `Vec`, `String`, `format!`), backed by the game's own heap.
@@ -149,8 +166,9 @@ build).
 
 ## Settings
 
-Players configure a mod in `viper.toml` next to the game, or the settings are embedded with
-`viper-patch --config` / `--set`. Values in the file override embedded ones.
+Players configure a mod in `mods/<name>.toml` next to its DLL (embedded with it when the game is
+patched), or in `viper.toml` next to the game, which every mod reads and which overrides the
+embedded settings. With a single mod, `viper-patch --config` / `--set` embed settings too.
 
 ```toml
 [viper]
@@ -188,8 +206,36 @@ hotkey are all reported in `viper.log` when the game starts.
 
 ## Logging
 
-`viper::log!("...", args)` writes a line to `viper.log` (and the debugger output). VIper itself logs
+`viper::log!("...", args)` writes a line to `viper.log` (and the debugger output). With more than
+one mod linked, each mod logs to its own `mods/<package name>.log` instead. VIper itself logs
 startup, every binding, every action failure, and what spawns and gives did.
+
+## Publishing in the mod store
+
+Players install store mods with `viper store install <id>`; VIper downloads the DLL into `mods`
+and keeps it updated. The store index is signed with the VIper release key, and lists every mod
+with its download URL, size and SHA-256, so players only ever get the exact file that was listed.
+
+To have a mod listed, publish its source and a release build of its DLL (built against the current
+VIper, whose link ABI is the `abi` field), and add an entry to `store/mods.toml`:
+
+```toml
+[[mod]]
+id = "my-mod"                     # a-z, 0-9 and -
+name = "My mod"
+version = "1.0.0"                 # semver; a higher version is offered as an update
+author = "you"
+description = "One line on what it does."
+file = "my_mod.dll"               # its name in the mods folder
+url = "https://.../my_mod.dll"    # https, a stable download of exactly this build
+sha256 = "..."                    # shasum -a 256 my_mod.dll
+size = 123456                     # bytes
+abi = 2
+source = "https://..."
+license = "..."
+```
+
+The example in `mods/examples/waypoint` is listed this way (built with each release).
 
 ## Status notes
 

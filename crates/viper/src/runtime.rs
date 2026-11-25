@@ -156,11 +156,18 @@ fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
     }
     let (settings, bad) = Settings::from_config(&cfg);
     problems.extend(bad);
-    let log_path = sys::WidePath::join(&[&dir], LOG_FILE);
+    // One of several mods: each logs to its own file, `mods\<name>.log`.
+    let (index, count) = link::slot();
+    let log_path = if count > 1 {
+        sys::WidePath::join(&[&dir], &alloc::format!("mods\\{name}.log"))
+    } else {
+        sys::WidePath::join(&[&dir], LOG_FILE)
+    };
     log::init(settings.log_file.then_some(&log_path));
     crate::log!(
-        "VIper {} running {name} {version}; game timestamp {:#010x}",
+        "VIper {} running {name} {version} (mod {} of {count}); game timestamp {:#010x}",
         env!("CARGO_PKG_VERSION"),
+        index + 1,
         link::game_timestamp()
     );
     crate::log!(
@@ -176,7 +183,9 @@ fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
     let mut m = Mod::new(cfg);
     register(&mut m);
     problems.append(&mut m.problems);
-    let (hotkeys, bad) = m.bindings();
+    // viper.toml is read by every mod: with others linked, `[keys]` lines for their actions are
+    // not this mod's mistakes.
+    let (hotkeys, bad) = m.bindings(count == 1);
     problems.extend(bad);
     for p in &problems {
         crate::log!("config: {p}");
@@ -345,7 +354,10 @@ impl MenuRuntime {
         }
         if view.is_some() && self.movie.is_none() {
             // SAFETY: on the home thread, inside the hook.
-            match unsafe { ui::Movie::create(MENU_MOVIE, "viper_menu") } {
+            // Each linked mod has its own scene and movie name.
+            let (slot, count) = link::slot();
+            let name = if count > 1 { alloc::format!("viper_menu_{slot}") } else { "viper_menu".into() };
+            match unsafe { ui::Movie::create(MENU_MOVIE, &name, slot) } {
                 Ok(m) => {
                     crate::log!("menu: movie loaded");
                     self.movie = Some(m);

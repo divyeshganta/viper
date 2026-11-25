@@ -1,0 +1,178 @@
+//! The `mods` folder: every `*.dll` in `<game folder>/mods` is linked into the patched executable.
+//!
+//! Installing a mod is putting its DLL there (by hand, or with the [store](crate::store)); removing
+//! it is deleting it. A mod's settings can sit next to it as `<name>.toml`, embedded with it the way
+//! `--config` embeds them for a single mod. Mods are linked in file-name order (case-insensitive),
+//! which is also the order they see each hook call in.
+
+use std::path::{Path, PathBuf};
+
+use viper_rt::config::Config;
+
+use crate::{config_text, easy, ModInput};
+
+/// The folder, relative to the game folder.
+pub const MODS_DIR: &str = "mods";
+
+/// A mod found in the folder.
+#[derive(Debug, Clone)]
+pub struct ModFile {
+    pub path: PathBuf,
+    /// The file name without `.dll`.
+    pub name: String,
+    pub dll: Vec<u8>,
+    /// The settings to embed: `<name>.toml` next to it, or the built-in settings when the DLL is
+    /// the built-in mod and has no file of its own. Checked and normalized.
+    pub config: String,
+}
+
+impl ModFile {
+    pub fn input(&self) -> ModInput<'_> {
+        ModInput {
+            name: self.name.clone(),
+            dll: &self.dll,
+            config: self.config.clone(),
+        }
+    }
+}
+
+/// `<game folder>/mods`.
+pub fn dir(game_dir: &Path) -> PathBuf {
+    game_dir.join(MODS_DIR)
+}
+
+/// Every mod in `<game_dir>/mods`, in link order. No folder means no mods.
+pub fn scan(game_dir: &Path) -> Result<Vec<ModFile>, String> {
+    scan_files(game_dir)?.into_iter().map(|p| load(&p)).collect()
+}
+
+/// The paths of the mod DLLs in `<game_dir>/mods`, in link order (not in subfolders).
+pub fn scan_files(game_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let d = dir(game_dir);
+    let rd = match std::fs::read_dir(&d) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot list {}: {e}", d.display())),
+    };
+    let mut paths: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))
+        .filter(|p| !p.file_name().unwrap_or_default().to_string_lossy().starts_with('.'))
+        .collect();
+    paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase());
+    Ok(paths)
+}
+
+fn load(path: &Path) -> Result<ModFile, String> {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let dll = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let sidecar = path.with_extension("toml");
+    let cfg = match std::fs::read(&sidecar) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", sidecar.display()))?;
+            let mut c = Config::default();
+            easy::merge_config(&mut c, &text, &sidecar.display().to_string())?;
+            c
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if easy::default_mod() == Some(dll.as_slice()) {
+                easy::default_config()?
+            } else {
+                Config::default()
+            }
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", sidecar.display())),
+    };
+    let config = config_text(&cfg).map_err(|e| format!("{}: {e}", sidecar.display()))?;
+    Ok(ModFile {
+        path: path.to_path_buf(),
+        name,
+        dll,
+        config,
+    })
+}
+
+/// File name the built-in mod gets in the mods folder.
+pub const BUILT_IN_FILE: &str = "viper_trainer.dll";
+
+/// Creates the mods folder with the built-in mod in it, if there is no folder yet. Returns whether
+/// it did.
+pub fn seed(game_dir: &Path) -> Result<bool, String> {
+    let d = dir(game_dir);
+    if d.exists() {
+        return Ok(false);
+    }
+    let Some(dll) = easy::default_mod() else { return Ok(false) };
+    std::fs::create_dir_all(&d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+    crate::fetch::write_atomic(&d.join(BUILT_IN_FILE), dll)?;
+    Ok(true)
+}
+
+/// What to link for the game in `game_dir`: the mods folder (created with the built-in mod in it
+/// when missing, see [`seed`]), or, when it holds no mod, the mod built into this patcher with its
+/// settings.
+pub fn to_link(game_dir: &Path) -> Result<Vec<ModFile>, String> {
+    seed(game_dir)?;
+    let found = scan(game_dir)?;
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    let dll = easy::default_mod().ok_or_else(|| {
+        format!(
+            "no mod to link: put a mod DLL in {} (this build carries none of its own)",
+            dir(game_dir).display()
+        )
+    })?;
+    Ok(vec![ModFile {
+        path: PathBuf::from("(built in)"),
+        name: BUILT_IN_FILE.trim_end_matches(".dll").into(),
+        dll: dll.to_vec(),
+        config: config_text(&easy::default_config()?).map_err(|e| e.to_string())?,
+    }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("viper-mods-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(MODS_DIR)).unwrap();
+        d
+    }
+
+    #[test]
+    fn scans_dlls_in_name_order_with_settings() {
+        let d = tmp("scan");
+        let m = dir(&d);
+        std::fs::write(m.join("b_mod.DLL"), b"b").unwrap();
+        std::fs::write(m.join("A_mod.dll"), b"a").unwrap();
+        std::fs::write(m.join("A_mod.toml"), "[keys]\nhello = \"F10\"\n").unwrap();
+        std::fs::write(m.join("notes.txt"), b"x").unwrap();
+        std::fs::write(m.join(".hidden.dll"), b"x").unwrap();
+        let found = scan(&d).unwrap();
+        let names: Vec<_> = found.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["A_mod", "b_mod"]);
+        assert!(found[0].config.contains("hello"));
+        assert_eq!(found[1].dll, b"b");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn bad_settings_are_reported() {
+        let d = tmp("bad");
+        std::fs::write(dir(&d).join("x.dll"), b"x").unwrap();
+        std::fs::write(dir(&d).join("x.toml"), "[keys]\nhello = \"NotAKey\"\n").unwrap();
+        assert!(scan(&d).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn no_folder_is_no_mods() {
+        let d = std::env::temp_dir().join("viper-mods-test-none-at-all");
+        assert!(scan(&d).unwrap().is_empty());
+    }
+}

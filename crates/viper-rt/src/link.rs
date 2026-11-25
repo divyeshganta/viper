@@ -46,6 +46,11 @@ pub fn game_timestamp() -> u32 {
     unsafe { read_volatile(addr_of!((*block()).game_timestamp)) }
 }
 
+/// `(index, count)` of this mod among the mods linked into the executable.
+pub fn slot() -> (u16, u16) {
+    viper_layout::Link::slot(unsafe { read_volatile(addr_of!((*block()).mods)) })
+}
+
 /// The config text embedded by the patcher.
 pub fn config_text() -> &'static [u8] {
     // SAFETY: the block is never written at run time.

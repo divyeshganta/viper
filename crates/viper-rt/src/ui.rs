@@ -57,11 +57,14 @@ macro_rules! call {
 }
 
 impl Movie {
-    /// Loads `bytes` (an uncompressed AS3 SWF or GFX) as movie `name` and puts it on screen.
+    /// Loads `bytes` (an uncompressed AS3 SWF or GFX) as movie `name` and puts it on screen, in
+    /// scene `slot` (one per mod linked into the game, so each mod's menu has its own; the movie
+    /// name must differ between slots too).
     ///
     /// # Safety
     /// Call only on VIper's home thread inside the hook, once the game's UI is up.
-    pub unsafe fn create(bytes: &'static [u8], name: &str) -> Result<Movie, &'static str> {
+    pub unsafe fn create(bytes: &'static [u8], name: &str, slot: u16) -> Result<Movie, &'static str> {
+        let scene_id = SCENE_ID.wrapping_add(slot as u32);
         let store = game_addr(g::SCALEFORM_STORE);
         if rd::<usize>(store) != game_addr(g::SCALEFORM_STORE_VTABLE) {
             return Err("the movie store isn't where this build keeps it");
@@ -71,7 +74,7 @@ impl Movie {
             return Err("the game's UI isn't up yet");
         }
         let find = call!(g::UI_SCENE_FIND, fn(usize, u32) -> usize);
-        if find(mgr, SCENE_ID) != mgr + ui_scene::MGR_NONE {
+        if find(mgr, scene_id) != mgr + ui_scene::MGR_NONE {
             return Err("the menu scene already exists");
         }
 
@@ -133,7 +136,7 @@ impl Movie {
         if scene == 0 {
             return Err("out of memory");
         }
-        let id = SCENE_ID;
+        let id = scene_id;
         call!(g::UI_SCENE_CTOR, fn(usize, usize, *const u32, u8))(
             scene,
             rd::<usize>(mgr + ui_scene::MGR_CTX),

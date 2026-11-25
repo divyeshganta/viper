@@ -7,8 +7,12 @@ executable, so the patched executable runs under anything that runs the original
 ```
  your game_scarlett_master.exe ─┐
                                 ├─► viper-patch ─► game_modded.exe (original + a .viper section)
- your_mod.dll (viper SDK) ──────┘
+ mods/*.dll (viper SDK) ────────┘
 ```
+
+Every DLL in the game folder's `mods` folder is linked, in file-name order (or the built-in trainer
+when there is none). Each mod is a complete image with its own copy of the runtime, so mods don't
+share state, and the hook runs them one after another (see *Several mods* below).
 
 ## The mod image
 
@@ -38,7 +42,23 @@ Defined in `viper-layout` (`Link`, magic `VIPRLNK1`, `ABI_VERSION`). The patcher
 | `imports[i]` | Address of the game's IAT slot for `IMPORTS[i]` (relocated) |
 | `payload_rva`, `payload_size` | Where the mod image sits in the game image |
 | `game_timestamp` | The patched executable's timestamp, for the log |
+| `mods` | This mod's index (low 16 bits) and the number of mods linked (high 16) |
 | `config` | Embedded `viper.toml` text (up to 4 KiB) |
+
+`ABI_VERSION` 2 added `mods`; the patcher refuses mods built for another ABI.
+
+## Several mods
+
+`patch_mods` places each mod image at its own page-aligned offset in `.viper`, relocates it there,
+and fills its link block. The hook site jumps to the first mod's hook entry; each mod's
+`hook_resume` is the **next** mod's hook entry, and the last one's is the game code (the
+trampoline). Every hook entry restores the argument registers before it jumps on, so each mod and
+finally the game see exactly the original call. Exception-table entries for all mods follow the
+game's, in order, so the table stays sorted.
+
+At run time a mod that is one of several logs to `mods/<package name>.log` instead of `viper.log`,
+and doesn't complain about `[keys]` entries in `viper.toml` that belong to the other mods. Its own
+settings come from `mods/<file name>.toml`, embedded when the game is patched.
 
 ## What the patcher does
 
@@ -108,7 +128,51 @@ the dispatcher at a time, and it refuses re-entry.
 | `viper-layout`: build description, link ABI, `Build::verify` | yes | verification against fake images, ABI layout, table consistency |
 | `viper-rt`: sys, log, config, keys, hash, math, engine | yes (+ `alloc`) | config parsing, key names and chords, the keyboard table, press detection, name hashing, math |
 | `viper`: the SDK and dispatcher | yes (+ `alloc`) | registration, hotkey overrides and conflicts, mod settings, ids, thread gating |
-| `viper-patch`: PE handling, patching, CLI | no | full patch of a synthetic game image (branch and prologue hooks) with a synthetic mod and with the built example mod; refusals; the supported build when `VIPER_GAME_EXE` is set |
+| `viper-patch`: PE handling, patching, the mods folder, signed updates and the store, CLI | no | full patch of a synthetic game image (branch and prologue hooks) with a synthetic mod and with the built example mod; refusals; chaining several mods; signature, version, index-serial and path checks; the supported build when `VIPER_GAME_EXE` is set |
+| `viper-release`: key generation, update manifest, store index, signing | no | (maintainer tool; its output is checked by `viper-patch`'s parsers when signing) |
+
+## Updates and the mod store
+
+Both run in the launcher before the game starts, never inside the game. Both rely on one Ed25519
+key: the public half is `keys/update.pub`, built into `viper-patch`; the private half never enters
+the repository (`docs/releasing.md`).
+
+* **Updates** (`viper_patch::update`). Each release publishes `update-v1.toml` (every file of the
+  release with its URL, size and SHA-256) and its signature `update-v1.toml.sig`. The launcher checks
+  the signature and that the version is newer than its own, downloads the files that differ from
+  what is installed, checks each against the manifest, and only then puts them in place (the
+  running program is moved aside to `<exe>.old` and restarted). The player's `viper.toml` is never
+  replaced, and a bundled mod the player deleted is not brought back. `[viper] update = false`
+  turns it off.
+* **The store** (`viper_patch::store`). `store-v1.toml` + `store-v1.toml.sig` list mods with their URL,
+  size, SHA-256 and link ABI, under a `serial` that only grows (an older index than one already
+  seen is refused). `store install` downloads a mod into `mods`, after checking it against the
+  index; `mods/.store.toml` records what the store installed, so only those files are ever
+  updated or removed by it and a player's own DLL of the same name is never overwritten.
+
+Downloads go through the system's `curl`, https only; nothing is trusted for coming over TLS, only
+for matching the signed documents.
+
+Opening `viper.exe` asks before installing a release (a task dialog: *Update VIper*, *Skip*, and
+*Don't ask me again for 7 days*, which skips the check for a week). How the updater holds up
+against the usual failures of update systems:
+
+| Failure | What VIper does |
+|---|---|
+| Forged, changed or substituted documents | Ed25519 over the exact bytes, checked before parsing; `kind` and `format` checked; no fallback |
+| Rollback to an old release or index | Only newer versions install; the store `serial` never goes down |
+| Freeze (an old, validly signed document served forever) | Every document `expires`; renewed and re-signed by the maintainer |
+| Endless or stalled downloads | Size cap enforced while streaming; transfers under 1 KiB/s for 30 s are dropped |
+| Mix-and-match, tampered files | Every file pinned by size and SHA-256 in the one signed manifest |
+| Paths outside the install, device names | Refused when the manifest is parsed, and again for the journal |
+| Check-then-write races | Each file is verified in memory and written from those same bytes |
+| Half-installed updates (crash, power cut, full disk) | Everything is downloaded and staged first; swaps follow a journal that the next start completes |
+| A new updater that can't start | It must pass `--self-test` with the expected version before it is installed; the old program is kept as `viper.previous.exe` |
+| Locked files (virus scanners), two copies updating | Renames are retried; an update lock |
+| A future manifest format | The format is in the file name (`update-v1.toml`); old updaters are bridged through a release that reads the new one |
+| Key rotation or exposure | Several trusted keys; `.sig` files hold one signature per key |
+| A malicious mod in the store | Revoked by hash in the signed index; every copy disables it |
+
 
 ## To confirm in the game
 

@@ -289,6 +289,9 @@ pub struct Settings {
     pub log_file: bool,
     /// How long an action may keep waiting for a model to stream in before it fails.
     pub model_wait_ms: u64,
+    /// Install signed VIper updates (and updates of mods from the store) before the game starts.
+    /// Read by the launcher, not in the game.
+    pub update: bool,
 }
 
 impl Default for Settings {
@@ -297,6 +300,7 @@ impl Default for Settings {
             enabled: true,
             log_file: true,
             model_wait_ms: 5000,
+            update: true,
         }
     }
 }
@@ -311,6 +315,7 @@ impl Settings {
                 "enabled" => parse_bool(v).map(|b| s.enabled = b).is_some(),
                 "log_file" => parse_bool(v).map(|b| s.log_file = b).is_some(),
                 "model_wait_ms" => parse_u64(v).filter(|&ms| ms <= 60_000).map(|ms| s.model_wait_ms = ms).is_some(),
+                "update" => parse_bool(v).map(|b| s.update = b).is_some(),
                 _ => {
                     bad.push(alloc::format!("unknown setting `viper.{k}`"));
                     continue;
@@ -395,7 +400,8 @@ mod tests {
             Settings {
                 enabled: false,
                 log_file: true,
-                model_wait_ms: 250
+                model_wait_ms: 250,
+                update: true,
             }
         );
         assert_eq!(bad.len(), 2, "{bad:?}");

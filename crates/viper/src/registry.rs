@@ -128,7 +128,9 @@ impl Mod {
     }
 
     /// The hotkeys after config overrides, one binding per action (same order), plus complaints.
-    pub(crate) fn bindings(&self) -> (Hotkeys, Vec<String>) {
+    /// With `strict`, a `[keys]` entry naming no action of this mod is one of them (not when other
+    /// mods share the config).
+    pub(crate) fn bindings(&self, strict: bool) -> (Hotkeys, Vec<String>) {
         let mut hk = Hotkeys::new();
         let mut bad = Vec::new();
         let overrides = self.config.section(SECTION_KEYS);
@@ -145,7 +147,7 @@ impl Mod {
             };
             hk.add(chord);
         }
-        for (k, _) in &overrides {
+        for (k, _) in overrides.iter().filter(|_| strict) {
             if !self.actions.iter().any(|a| a.name == *k) {
                 bad.push(alloc::format!("`keys.{k}`: no action has that name"));
             }
@@ -186,7 +188,7 @@ mod tests {
             .action("give", Key::F6, |_| Ok(()))
             .action("clear", Key::F7, |_| Ok(()));
         m.unbound_action("extra", |_| Ok(()));
-        let (mut hk, bad) = m.bindings();
+        let (mut hk, bad) = m.bindings(true);
         assert!(bad.is_empty(), "{bad:?}");
         assert_eq!(hk.binding(0), Some(Chord::new(Key::F5).ctrl()));
         assert_eq!(hk.binding(1), Some(Chord::new(Key::F6)));
@@ -200,10 +202,19 @@ mod tests {
     fn bad_overrides_are_reported() {
         let mut m = with_config("keys.spawn = F99\nkeys.nope = F1\nkeys.give = F5\n");
         m.action("spawn", Key::F5, |_| Ok(())).action("give", Key::F6, |_| Ok(()));
-        let (hk, bad) = m.bindings();
+        let (hk, bad) = m.bindings(true);
         assert_eq!(hk.binding(0), Some(Key::F5.into()), "default kept");
         assert_eq!(bad.len(), 3, "{bad:?}");
         assert!(bad[0].contains("keys.spawn") && bad[1].contains("keys.nope") && bad[2].contains("share a hotkey"));
+    }
+
+    #[test]
+    fn other_mods_keys_are_not_complaints() {
+        let mut m = with_config("keys.spawn = F99\nkeys.other_mods_action = F1\n");
+        m.action("spawn", Key::F5, |_| Ok(()));
+        let (_, bad) = m.bindings(false);
+        assert_eq!(bad.len(), 1, "only the bad key: {bad:?}");
+        assert!(bad[0].contains("keys.spawn"));
     }
 
     #[test]

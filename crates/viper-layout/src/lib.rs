@@ -23,7 +23,7 @@ pub mod game;
 /// `"VIPRLNK1"`, the first eight bytes of the [`Link`] block.
 pub const LINK_MAGIC: u64 = u64::from_le_bytes(*b"VIPRLNK1");
 /// Bumped whenever [`Link`] or [`IMPORTS`] change.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 /// Export name of the [`Link`] block in a mod DLL.
 pub const LINK_EXPORT: &str = "VIPER_LINK";
 /// Export name of the hook entry the patcher points [`game::Build::input_dispatch`] at.
@@ -50,7 +50,9 @@ pub struct Link {
     pub payload_size: u32,
     /// The game executable's TimeDateStamp, for the log.
     pub game_timestamp: u32,
-    pub _reserved: u32,
+    /// Where this mod sits among the mods linked into the same executable: index in the low 16
+    /// bits, count in the high 16 ([`Link::slot`]). Mods are chained in index order.
+    pub mods: u32,
     /// Address of the game's IAT slot for `IMPORTS[i]` (relocated pointers).
     pub imports: [u64; IMPORT_COUNT],
     /// The embedded config text, NUL-padded.
@@ -69,10 +71,17 @@ impl Link {
             payload_rva: 0,
             payload_size: 0,
             game_timestamp: 0,
-            _reserved: 0,
+            mods: 0,
             imports: [0; IMPORT_COUNT],
             config: [0; CONFIG_SIZE],
         }
+    }
+
+    /// `(index, count)` of this mod among the mods linked into the executable. A block filled by a
+    /// patcher that linked one mod reads `(0, 1)`.
+    pub const fn slot(mods: u32) -> (u16, u16) {
+        let count = (mods >> 16) as u16;
+        ((mods & 0xFFFF) as u16, if count == 0 { 1 } else { count })
     }
 }
 
@@ -87,6 +96,7 @@ pub mod link_offsets {
     pub const PAYLOAD_RVA: usize = 32;
     pub const PAYLOAD_SIZE: usize = 36;
     pub const GAME_TIMESTAMP: usize = 40;
+    pub const MODS: usize = 44;
     pub const IMPORTS: usize = 48;
     pub const CONFIG: usize = IMPORTS + 8 * super::IMPORT_COUNT;
     pub const SIZE: usize = CONFIG + super::CONFIG_SIZE;
@@ -98,6 +108,7 @@ const _: () = {
     assert!(offset_of!(Link, hook_resume) == link_offsets::HOOK_RESUME);
     assert!(offset_of!(Link, payload_rva) == link_offsets::PAYLOAD_RVA);
     assert!(offset_of!(Link, game_timestamp) == link_offsets::GAME_TIMESTAMP);
+    assert!(offset_of!(Link, mods) == link_offsets::MODS);
     assert!(offset_of!(Link, imports) == link_offsets::IMPORTS);
     assert!(offset_of!(Link, config) == link_offsets::CONFIG);
     assert!(size_of::<Link>() == link_offsets::SIZE);

@@ -585,3 +585,98 @@ fn links_the_built_example_mod() {
         "and the loader rebases it"
     );
 }
+
+#[test]
+fn chains_several_mods() {
+    use viper_patch::{patch_mods, ModInput};
+    let exe = fake_game();
+    let (a, b, c) = (fake_mod(false), fake_mod(false), fake_mod(false));
+    let inputs = [
+        ModInput { name: "a".into(), dll: &a, config: "[mod]\nwho = \"a\"\n".into() },
+        ModInput { name: "b".into(), dll: &b, config: "[mod]\nwho = \"b\"\n".into() },
+        ModInput { name: "c".into(), dll: &c, config: String::new() },
+    ];
+    let (out, r) = patch_mods(&exe, &inputs, &fake_build(prologue_hook())).unwrap();
+    let pe = Pe::parse(&out).unwrap();
+    assert_eq!(r.mods.len(), 3);
+    // Page-aligned, in order, the trampoline after the last.
+    for w in r.mods.windows(2) {
+        assert!(w[1].rva >= w[0].rva + w[0].size && w[1].rva % 0x1000 == 0);
+    }
+    let t = r.trampoline.unwrap();
+    assert!(t.rva >= r.mods[2].rva + r.mods[2].size);
+
+    // The site reaches the first mod; each continues into the next; the last into the game.
+    let site = pe.bytes(&out, 0x1300, 5).unwrap();
+    assert_eq!(0x1305 + i32::from_le_bytes(site[1..5].try_into().unwrap()) as i64, r.mods[0].hook_entry as i64);
+    let relocs = pe.relocs(&out).unwrap();
+    for (k, m) in r.mods.iter().enumerate() {
+        let next = r.mods.get(k + 1).map_or(t.rva, |n| n.hook_entry);
+        let l = m.rva + MOD_LINK + lo::HOOK_RESUME as u32;
+        assert_eq!(u64_at(pe.bytes(&out, l, 8).unwrap(), 0).unwrap(), GAME_BASE + next as u64, "mod {k}");
+        assert!(relocs.contains(&(l, pe::REL_DIR64)));
+        let slot = u32_at(pe.bytes(&out, m.rva + MOD_LINK + lo::MODS as u32, 4).unwrap(), 0).unwrap();
+        assert_eq!(Link::slot(slot), (k as u16, 3));
+    }
+
+    let info = inspect(&out).unwrap();
+    assert_eq!(info.mods.len(), 3);
+    assert_eq!(info.hook_resume, t.rva);
+    assert!(info.mods[1].config.contains("\"b\""));
+    assert_eq!(info.mods[2].config, "");
+
+    // Every mod's functions are in the exception table, still sorted.
+    let (prva, psize) = pe.dir(&out, dir::EXCEPTION).unwrap();
+    let pd = pe.bytes(&out, prva, psize as usize).unwrap();
+    for m in &r.mods {
+        assert!((0..psize as usize / 12).any(|k| {
+            let b = u32_at(pd, 12 * k).unwrap();
+            b >= m.rva && b < m.rva + m.size
+        }));
+    }
+}
+
+#[test]
+fn one_bad_mod_names_itself() {
+    use viper_patch::{patch_mods, ModInput};
+    let exe = fake_game();
+    let good = fake_mod(false);
+    let bad = fake_mod(true);
+    let inputs = [
+        ModInput { name: "good".into(), dll: &good, config: String::new() },
+        ModInput { name: "broken".into(), dll: &bad, config: String::new() },
+    ];
+    let e = patch_mods(&exe, &inputs, &fake_build(hook_site())).unwrap_err();
+    assert!(e.0.starts_with("broken: "), "{}", e.0);
+    assert!(patch_mods(&exe, &[], &fake_build(hook_site())).is_err());
+}
+
+#[test]
+fn chains_the_built_example_mods() {
+    use viper_patch::{patch_mods, ModInput};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/examples");
+    let read = |m: &str| std::fs::read(dir.join(format!("{m}/target/x86_64-pc-windows-msvc/release/viper_{m}.dll")));
+    let (Ok(trainer), Ok(waypoint)) = (read("trainer"), read("waypoint")) else {
+        eprintln!("note: the example mods are not both built; skipping");
+        return;
+    };
+    let inputs = [
+        ModInput { name: "viper_trainer".into(), dll: &trainer, config: String::new() },
+        ModInput { name: "viper_waypoint".into(), dll: &waypoint, config: "[keys]\ngo_waypoint = \"Ctrl+F11\"\n".into() },
+    ];
+    let (out, r) = patch_mods(&fake_game(), &inputs, &fake_build(hook_site())).expect("both link");
+    let pe = Pe::parse(&out).unwrap();
+    // Each hook entry ends in `jmp [rip + X]` through its own link block: the first mod continues
+    // into the second, the second into the game.
+    for (k, m) in r.mods.iter().enumerate() {
+        let entry = pe.bytes(&out, m.hook_entry, 0x60).unwrap();
+        let at = entry.windows(2).position(|w| w == [0xFF, 0x25]).expect("an indirect jmp");
+        let disp = i32::from_le_bytes(entry[at + 2..at + 6].try_into().unwrap());
+        let slot = (m.hook_entry as i64 + at as i64 + 6 + disp as i64) as u32;
+        let next = r.mods.get(k + 1).map_or(0x1200, |n| n.hook_entry);
+        assert_eq!(u64_at(pe.bytes(&out, slot, 8).unwrap(), 0).unwrap(), GAME_BASE + next as u64, "mod {k}");
+    }
+    let info = inspect(&out).unwrap();
+    assert_eq!(info.mods.iter().map(|m| m.slot).collect::<Vec<_>>(), [(0, 2), (1, 2)]);
+    assert!(info.mods[1].config.contains("Ctrl+F11"));
+}

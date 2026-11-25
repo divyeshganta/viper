@@ -9,3 +9,8 @@ repository.workspace = true
 [dependencies]
 viper-layout = { path = "../viper-layout" }
 viper-rt = { path = "../viper-rt" }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "fast"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
