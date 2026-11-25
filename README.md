@@ -91,5 +91,7 @@ overridden by a `viper.toml` next to the game (see `mods/examples/trainer/viper.
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
-Contributions are accepted under the same terms.
+Licensed under the [GNU Lesser General Public License, version 2.1](LICENSE) or (at your option)
+any later version (`LGPL-2.1-or-later`). Contributions are accepted under the same terms.
+
+The menu font is DejaVu Sans; its license is in `crates/viper/menu/DejaVu-LICENSE`.
