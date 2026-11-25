@@ -2,12 +2,12 @@
 //! actions: on the first call it sets up, then on every call it reads the keyboard, detects hotkey
 //! presses and runs the actions they are bound to, before the handler itself runs.
 //!
-//! **Threads.** The game runs the cheat-input handler as a job, and which thread runs that job is
-//! not confirmed yet. The dispatcher records the thread of its first call (the *home* thread) and
-//! only calls into the engine there: presses seen on any other thread are queued and run on the
-//! next call from the home thread (or dropped after [`QUEUED_PRESS_MAX_AGE_MS`]). The thread ids are
-//! logged, so a run of the game shows whether the handler always runs on one thread. Whether the
-//! home thread is the game's main thread still has to be checked in the game.
+//! **Threads.** The game runs the cheat-input handler as a job on any of its worker threads (about
+//! eight; measured in the game), about 30 times a second in all. Engine calls are made on one of
+//! them at a time, the *home* thread: presses seen on other threads are queued and run on its next
+//! call. When the home thread hasn't called for [`HOME_STALE_MS`], the next thread to call becomes
+//! home, so presses don't wait while the game schedules the job elsewhere. A queued press is dropped
+//! only if no thread calls for [`QUEUED_PRESS_MAX_AGE_MS`] (e.g. while the game loads).
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -33,12 +33,20 @@ const LOG_FILE: &str = "viper.log";
 const MAX_CONFIG_FILE: usize = 64 * 1024;
 /// A press queued on another thread is dropped if the home thread doesn't come by within this.
 pub const QUEUED_PRESS_MAX_AGE_MS: u64 = 2000;
+/// How many home-thread moves get a log line.
+const HOME_MOVES_LOGGED: u32 = 5;
+/// If the home thread hasn't called for this long, the next thread to call becomes home.
+pub const HOME_STALE_MS: u64 = 500;
 /// How many distinct foreign thread ids get a log line.
 const FOREIGN_THREADS_LOGGED: usize = 8;
 
 /// Which calls may touch the engine: only those on the home thread.
 pub(crate) struct ThreadGate {
     home: u32,
+    /// When the home thread last called.
+    home_seen: u64,
+    /// How many times the home thread moved (for the log).
+    pub(crate) moves: u32,
     /// `(action, pressed at ms)` seen on other threads.
     queued: Vec<(usize, u64)>,
     foreign_seen: Vec<u32>,
@@ -58,6 +66,8 @@ impl ThreadGate {
     pub(crate) fn new(home: u32) -> Self {
         Self {
             home,
+            home_seen: 0,
+            moves: 0,
             queued: Vec::new(),
             foreign_seen: Vec::new(),
         }
@@ -65,6 +75,15 @@ impl ThreadGate {
 
     pub(crate) fn admit(&mut self, thread: u32, now: u64, fired: Vec<usize>) -> (Admit, usize) {
         let mut dropped = 0;
+        if thread != self.home && now.saturating_sub(self.home_seen) > HOME_STALE_MS {
+            // The game stopped running the handler on the home thread (it schedules the job on any
+            // worker): this thread takes over, so presses don't wait.
+            self.home = thread;
+            self.moves += 1;
+        }
+        if thread == self.home {
+            self.home_seen = now;
+        }
         if thread != self.home {
             for i in fired {
                 if !self.queued.iter().any(|&(q, _)| q == i) {
@@ -236,7 +255,11 @@ impl Runtime {
             }
         }
         let thread = sys::thread_id();
+        let moves = self.gate.moves;
         let (admit, dropped) = self.gate.admit(thread, now, fired);
+        if self.gate.moves != moves && self.gate.moves <= HOME_MOVES_LOGGED {
+            crate::log!("actions now run on thread {thread} (the previous one stopped calling)");
+        }
         if dropped > 0 {
             crate::log!("dropped {dropped} hotkey press(es) queued on another thread for over {QUEUED_PRESS_MAX_AGE_MS} ms");
         }
@@ -455,11 +478,22 @@ mod tests {
     }
 
     #[test]
-    fn stale_queued_presses_are_dropped() {
+    fn a_quiet_home_thread_hands_over() {
         let mut g = ThreadGate::new(1);
+        assert_eq!(g.admit(1, 100, vec![]).0, Admit::Run(vec![]));
+        assert_eq!(g.admit(2, 300, vec![5]).0, Admit::Defer { new_thread: true }, "home seen recently");
+        assert_eq!(g.admit(3, 100 + HOME_STALE_MS + 1, vec![]).0, Admit::Run(vec![5]), "takes over, runs the queue");
+        assert_eq!(g.moves, 1);
+        assert!(matches!(g.admit(1, 700, vec![]).0, Admit::Defer { .. }), "the old home is foreign now");
+    }
+
+    #[test]
+    fn stale_queued_presses_are_dropped() {
+        // Only when no thread at all calls for that long (e.g. while the game loads).
+        let mut g = ThreadGate::new(1);
+        g.admit(1, 0, vec![]);
         g.admit(2, 0, vec![0]);
-        g.admit(3, QUEUED_PRESS_MAX_AGE_MS, vec![1]);
-        assert_eq!(g.admit(1, QUEUED_PRESS_MAX_AGE_MS + 1, vec![]), (Admit::Run(vec![1]), 1));
+        assert_eq!(g.admit(1, QUEUED_PRESS_MAX_AGE_MS + 1, vec![1]), (Admit::Run(vec![1]), 1));
     }
 
     #[test]

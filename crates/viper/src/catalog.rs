@@ -6,7 +6,30 @@ use alloc::vec::Vec;
 
 use viper_rt::engine;
 
-use crate::{Game, Model};
+use crate::{Game, Model, Weapon};
+
+/// A weapon the game defines, with the name it shows and its group (e.g. "Pistol").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeaponModel {
+    pub weapon: Weapon,
+    /// The name the game shows; empty if the game has no text for it.
+    pub name: String,
+    /// The weapon group, e.g. "Rifle"; empty for groups without a known name.
+    pub group: String,
+    /// The group's place in the weapon wheel (lower first).
+    order: usize,
+}
+
+impl WeaponModel {
+    /// The name, or the weapon hash when the game has no name for it.
+    pub fn label(&self) -> String {
+        if self.name.is_empty() {
+            alloc::format!("{:#010x}", self.weapon.hash())
+        } else {
+            self.name.clone()
+        }
+    }
+}
 
 /// A vehicle model the game defines, with its display name and make in the player's language.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +72,31 @@ impl Game<'_> {
     /// The vehicle models matching `query` (see [`search`]), best match first.
     pub fn find_vehicle_models(&self, query: &str) -> Vec<VehicleModel> {
         search(&self.vehicle_models(), query).into_iter().cloned().collect()
+    }
+}
+
+impl Game<'_> {
+    /// Every weapon the game defines as an item (so it can be given), with its name and group,
+    /// sorted the way the weapon wheel groups them, then by name.
+    pub fn weapons(&self) -> Vec<WeaponModel> {
+        use viper_rt::layout::game::WEAPON_GROUPS;
+        let mut list: Vec<WeaponModel> = engine::weapon_items()
+            .into_iter()
+            .map(|e| {
+                let (order, group) = WEAPON_GROUPS
+                    .iter()
+                    .position(|&(h, _)| h == e.group)
+                    .map_or((WEAPON_GROUPS.len(), ""), |i| (i, WEAPON_GROUPS[i].1));
+                WeaponModel {
+                    weapon: Weapon::from_hash(e.hash),
+                    name: engine::text(e.name_label).unwrap_or_default(),
+                    group: group.into(),
+                    order,
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| (a.order, a.name.is_empty(), a.name.to_lowercase()).cmp(&(b.order, b.name.is_empty(), b.name.to_lowercase())));
+        list
     }
 }
 

@@ -7,15 +7,20 @@
 //!
 //! ```ignore
 //! #![no_std]
-//! use viper::{vehicle, weapon, Key};
+//! use viper::{Error, Key};
 //!
 //! viper::register!(|m: &mut viper::Mod| {
-//!     m.action("spawn_vehicle", Key::F5, |g| {
+//!     // Vehicles and weapons by the names the game shows.
+//!     m.action("spawn_banshee", Key::F5, |g| {
+//!         let banshee = g.find_vehicle_models("Banshee").into_iter().next().ok_or(Error::NotFound)?;
 //!         let me = g.player()?;
-//!         let car = g.spawn_vehicle(vehicle!(0x0123_4567_89AB_CDEF), me.ahead(5.0)?, me.heading()?)?;
+//!         let car = g.spawn_vehicle(banshee.model, me.ahead(5.0)?, me.heading()?)?;
 //!         me.enter(&car)
 //!     });
-//!     m.action("give_weapons", Key::F6, |g| g.player()?.give_weapon(weapon!("WEAPON_PISTOL"), 250));
+//!     m.action("give_rifle", Key::F6, |g| {
+//!         let rifle = g.weapons().into_iter().find(|w| w.name == "Assault Rifle").ok_or(Error::NotFound)?;
+//!         g.player()?.give_weapon(rifle.weapon, 250)
+//!     });
 //!     m.action("clear_wanted", Key::F7, |g| g.player()?.clear_wanted_level());
 //! });
 //! ```
@@ -40,7 +45,7 @@ mod ids;
 mod registry;
 mod runtime;
 
-pub use catalog::VehicleModel;
+pub use catalog::{VehicleModel, WeaponModel};
 pub use menu::{Menu, MenuHandler, Page, Row};
 pub use error::{Error, Result};
 pub use game::{Game, Ped, Player, Vehicle};

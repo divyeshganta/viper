@@ -29,6 +29,65 @@ pub(crate) struct State {
     vehicle_params: Vec<(Box<VehicleParams>, u64)>,
     arming: Vec<Arming>,
     invincible: Option<Invincible>,
+    abilities: Abilities,
+    world: World,
+    teleport: Option<Teleport>,
+}
+
+/// World settings a mod holds: missions and other game systems reset them, so they are re-applied.
+#[derive(Default)]
+struct World {
+    clock_frozen: bool,
+    weather: Option<u32>,
+    time_scale: Option<f32>,
+    checked: u64,
+}
+
+/// A teleport waiting for the ground under its destination to load.
+struct Teleport {
+    ped: usize,
+    slot: u32,
+    x: f32,
+    y: f32,
+    /// The height the player waits at.
+    high: f32,
+    since: u64,
+}
+
+/// How long a teleport waits for the ground to load before leaving the player where they are.
+const TELEPORT_WAIT_MS: u64 = 5000;
+
+/// Player abilities set by a mod, kept on the player's current ped: the game resets some of them
+/// (a new ped after a death, ped events), so they are re-applied.
+#[derive(Default)]
+struct Abilities {
+    infinite_ammo: bool,
+    infinite_stamina: bool,
+    /// Sprint multiplier, when set.
+    run: Option<f32>,
+    /// The ped they were last applied to, and when.
+    ped: usize,
+    slot: u32,
+    checked: u64,
+}
+
+impl Abilities {
+    fn any(&self) -> bool {
+        self.infinite_ammo || self.infinite_stamina || self.run.is_some()
+    }
+
+    /// Applies what is on to `ped` (live).
+    unsafe fn apply(&self, ped: usize) {
+        if self.infinite_ammo {
+            engine::set_infinite_ammo(ped, true);
+        }
+        if self.infinite_stamina && !engine::infinite_stamina(ped) {
+            engine::set_infinite_stamina(ped, true);
+        }
+        if let Some(m) = self.run {
+            engine::set_run_multiplier(ped, m);
+        }
+    }
 }
 
 /// Invincibility as set by a mod: kept on the player's current ped.
@@ -62,6 +121,9 @@ impl State {
     /// Advances pending work. Called by the runtime on every hook call.
     pub(crate) fn service(&mut self, now: u64) {
         self.keep_invincible(now);
+        self.keep_abilities(now);
+        self.keep_world(now);
+        self.finish_teleport(now);
         while let Some(i) = self
             .vehicle_params
             .iter()
@@ -100,6 +162,61 @@ impl State {
 }
 
 impl State {
+    /// Re-applies the held world settings about once a second.
+    fn keep_world(&mut self, now: u64) {
+        let w = &mut self.world;
+        if (!w.clock_frozen && w.weather.is_none() && w.time_scale.is_none()) || now.saturating_sub(w.checked) < INVINCIBLE_CHECK_MS {
+            return;
+        }
+        w.checked = now;
+        if w.clock_frozen && !engine::clock_frozen() {
+            engine::set_clock_frozen(true);
+        }
+        if let Some(h) = w.weather {
+            // Compare indexes: the game may hold a type that stands in for the one asked for.
+            if engine::weather_index(h).is_some_and(|i| engine::persisting_weather_index() != Some(i)) {
+                engine::set_weather(h);
+            }
+        }
+        if let Some(s) = w.time_scale {
+            engine::set_time_scale(s);
+        }
+    }
+
+    /// Puts a teleported player on the ground once its collision has loaded.
+    fn finish_teleport(&mut self, now: u64) {
+        let Some(t) = &self.teleport else { return };
+        if Pool::Peds.slot_of(t.ped) != Some(t.slot) {
+            self.teleport = None;
+            return;
+        }
+        let probe = Vec3::new(t.x, t.y, t.high + 50.0);
+        if let Some(z) = engine::ground_z(probe) {
+            // SAFETY: the slot check above proved the ped is live.
+            unsafe { engine::set_ped_position(t.ped, Vec3::new(t.x, t.y, z + 1.0), true) };
+            crate::log!("teleport: on the ground at ({:.1}, {:.1}, {:.1})", t.x, t.y, z + 1.0);
+            self.teleport = None;
+        } else if now.saturating_sub(t.since) > TELEPORT_WAIT_MS {
+            crate::log!("teleport: the ground didn't load in time; staying at height {:.1}", t.high);
+            self.teleport = None;
+        }
+    }
+
+    /// Re-applies the player abilities about once a second, and at once on a new player ped.
+    fn keep_abilities(&mut self, now: u64) {
+        let a = &mut self.abilities;
+        if !a.any() {
+            return;
+        }
+        let ped = engine::local_ped();
+        let Some(slot) = Pool::Peds.slot_of(ped) else { return };
+        if (ped, slot) != (a.ped, a.slot) || now.saturating_sub(a.checked) >= INVINCIBLE_CHECK_MS {
+            // SAFETY: `slot_of` proved `ped` is a live ped.
+            unsafe { a.apply(ped) };
+            (a.ped, a.slot, a.checked) = (ped, slot, now);
+        }
+    }
+
     /// Keeps invincibility on the player: on a new player ped (after a death or a character change)
     /// at once, and about once a second if something reset the multipliers.
     fn keep_invincible(&mut self, now: u64) {
@@ -137,6 +254,115 @@ impl<'r> Game<'r> {
             now,
             _main_thread: PhantomData,
         }
+    }
+
+    /// Shows a short message on screen, the way the game shows its own hints; it stays up for a
+    /// time that follows its length.
+    pub fn notify(&self, text: &str) -> Result<()> {
+        if engine::show_text(text) {
+            Ok(())
+        } else {
+            Err(Error::NotInGame)
+        }
+    }
+
+    /// The game clock: (hour, minute).
+    pub fn clock(&self) -> (u32, u32) {
+        engine::clock()
+    }
+
+    /// Sets the time of day.
+    pub fn set_clock(&self, hour: u32, minute: u32) -> Result<()> {
+        if hour >= 24 || minute >= 60 {
+            return Err(Error::InvalidArgument("the time is 0:00 to 23:59"));
+        }
+        engine::set_clock(hour, minute);
+        Ok(())
+    }
+
+    /// Stops the clock (`true`) or lets it run again. Held until switched off.
+    pub fn freeze_clock(&self, frozen: bool) {
+        engine::set_clock_frozen(frozen);
+        let mut s = self.state.borrow_mut();
+        s.world.clock_frozen = frozen;
+        s.world.checked = self.now;
+    }
+
+    /// Whether the clock is stopped.
+    pub fn is_clock_frozen(&self) -> bool {
+        engine::clock_frozen()
+    }
+
+    /// The weather types the game has: (name hash, name). The name is empty for types VIper doesn't
+    /// know a name for.
+    pub fn weather_types(&self) -> Vec<(u32, &'static str)> {
+        use viper_rt::layout::game::WEATHER_NAMES;
+        engine::weather_types()
+            .into_iter()
+            .map(|h| (h, WEATHER_NAMES.iter().find(|&&(n, _)| n == h).map_or("", |&(_, name)| name)))
+            .collect()
+    }
+
+    /// Changes the weather now (`hash` from [`Game::weather_types`]) and holds it until
+    /// [`Game::clear_weather`].
+    pub fn set_weather(&self, hash: u32) -> Result<()> {
+        if !engine::set_weather(hash) {
+            return Err(Error::InvalidArgument("the game has no such weather"));
+        }
+        let mut s = self.state.borrow_mut();
+        s.world.weather = Some(hash);
+        s.world.checked = self.now;
+        Ok(())
+    }
+
+    /// The weather held with [`Game::set_weather`], if any.
+    pub fn held_weather(&self) -> Option<u32> {
+        self.state.borrow().world.weather
+    }
+
+    /// Lets the weather change by itself again.
+    pub fn clear_weather(&self) {
+        engine::clear_weather();
+        self.state.borrow_mut().world.weather = None;
+    }
+
+    /// Slow motion: `Some(scale)` slows the game down (0.05 to 1.0; 0.3 is a common choice), `None`
+    /// restores normal speed. Held until switched off.
+    pub fn set_slow_motion(&self, scale: Option<f32>) -> Result<()> {
+        if let Some(s) = scale {
+            if !(0.05..=1.0).contains(&s) {
+                return Err(Error::InvalidArgument("the slow-motion scale is 0.05 to 1.0"));
+            }
+        }
+        if !engine::set_time_scale(scale.unwrap_or(1.0)) {
+            return Err(Error::Refused("the game is controlling time right now"));
+        }
+        self.state.borrow_mut().world.time_scale = scale;
+        Ok(())
+    }
+
+    /// The slow-motion scale set with [`Game::set_slow_motion`], if any.
+    pub fn slow_motion(&self) -> Option<f32> {
+        self.state.borrow().world.time_scale
+    }
+
+    /// The player's map waypoint (x, y), if one is set.
+    pub fn waypoint(&self) -> Option<(f32, f32)> {
+        engine::waypoint()
+    }
+
+    /// Removes the ambient vehicles and people within `radius` metres of the player (not the
+    /// player's vehicle, nothing a mission owns). Returns how many (vehicles, people) were removed;
+    /// people are removed a few at a time, so repeat for a crowded area.
+    pub fn clear_area(&self, radius: f32) -> Result<(u32, u32)> {
+        if !(0.0..=500.0).contains(&radius) {
+            return Err(Error::InvalidArgument("the radius is 0 to 500 m"));
+        }
+        let me = self.player()?;
+        let ped = me.live()?;
+        let keep = me.vehicle()?.map_or(0, |v| v.ptr);
+        // SAFETY: `live` checked the ped; `keep` is the player's live vehicle or 0.
+        Ok(unsafe { engine::clear_area(engine::position(ped), radius, ped, keep) })
     }
 
     /// The local player. [`Error::NotInGame`] while there is none.
@@ -398,6 +624,113 @@ impl Player<'_> {
         Ok(())
     }
 
+    /// Whether the player has `weapon`.
+    pub fn has_weapon(&self, weapon: Weapon) -> Result<bool> {
+        let ped = self.live()?;
+        // SAFETY: `live` checked the ped.
+        unsafe {
+            let inv = engine::inventory(ped);
+            Ok(inv != 0 && engine::find_item(inv, weapon.hash()) != 0)
+        }
+    }
+
+    /// Whether the player can take `weapon` now: it can be carried, fits the player's slots, and
+    /// the player doesn't have it already.
+    pub fn can_take_weapon(&self, weapon: Weapon) -> Result<bool> {
+        let ped = self.live()?;
+        // SAFETY: `live` checked the ped.
+        Ok(unsafe { engine::can_take_weapon(ped, weapon.hash()) })
+    }
+
+    /// Teleports the player (on foot) to the map waypoint: high above it at once, then onto the
+    /// ground as soon as the game has loaded it (within a few seconds). [`Error::NotFound`] without a
+    /// waypoint.
+    pub fn teleport_to_waypoint(&self) -> Result<()> {
+        let ped = self.live()?;
+        let (x, y) = engine::waypoint().ok_or(Error::NotFound)?;
+        if self.vehicle()?.is_some() {
+            return Err(Error::Refused("get out of the vehicle first"));
+        }
+        let high = engine::terrain_height(x, y).map_or(1000.0, |h| h + 10.0);
+        // SAFETY: `live` checked the ped.
+        unsafe { engine::set_ped_position(ped, Vec3::new(x, y, high), true) };
+        self.state.borrow_mut().teleport = Some(Teleport { ped, slot: self.slot, x, y, high, since: self.now });
+        crate::log!("teleport: to the waypoint at ({x:.1}, {y:.1}), waiting at height {high:.1}");
+        Ok(())
+    }
+
+    /// Heals the player to full health, getting them up first if they are down.
+    /// [`Error::Refused`] if they are already dying.
+    pub fn heal(&self) -> Result<()> {
+        let ped = self.live()?;
+        // SAFETY: `live` checked the ped.
+        if unsafe { engine::heal(ped) } {
+            Ok(())
+        } else {
+            Err(Error::Refused("the player is dying"))
+        }
+    }
+
+    /// Infinite ammo (`true`): shots use no ammo, so weapons never need reloading, and reserve
+    /// ammo never runs out. Kept on across deaths and character changes until switched off.
+    pub fn set_infinite_ammo(&self, on: bool) -> Result<()> {
+        let ped = self.live()?;
+        // SAFETY: `live` checked the ped.
+        if !unsafe { engine::set_infinite_ammo(ped, on) } {
+            return Err(Error::NoInventory);
+        }
+        self.keep(|a| a.infinite_ammo = on);
+        Ok(())
+    }
+
+    /// Whether infinite ammo is on (as set with [`Player::set_infinite_ammo`]).
+    pub fn has_infinite_ammo(&self) -> bool {
+        self.state.borrow().abilities.infinite_ammo
+    }
+
+    /// Infinite stamina (`true`): sprinting, swimming and climbing never tire the player. Kept on
+    /// until switched off.
+    pub fn set_infinite_stamina(&self, on: bool) -> Result<()> {
+        let ped = self.live()?;
+        // SAFETY: `live` checked the ped.
+        unsafe { engine::set_infinite_stamina(ped, on) };
+        self.keep(|a| a.infinite_stamina = on);
+        Ok(())
+    }
+
+    /// Whether the player's stamina never drains.
+    pub fn has_infinite_stamina(&self) -> Result<bool> {
+        let ped = self.live()?;
+        // SAFETY: `live` checked the ped.
+        Ok(unsafe { engine::infinite_stamina(ped) })
+    }
+
+    /// Sets how fast the player sprints: 1.0 is normal, up to 2.0. Kept until set back to 1.0.
+    pub fn set_run_speed(&self, multiplier: f32) -> Result<()> {
+        if !(1.0..=2.0).contains(&multiplier) {
+            return Err(Error::InvalidArgument("the run speed is 1.0 to 2.0"));
+        }
+        let ped = self.live()?;
+        // SAFETY: `live` checked the ped.
+        if !unsafe { engine::set_run_multiplier(ped, multiplier) } {
+            return Err(Error::Refused("the player has no player state"));
+        }
+        self.keep(|a| a.run = (multiplier != 1.0).then_some(multiplier));
+        Ok(())
+    }
+
+    /// The run speed set with [`Player::set_run_speed`] (1.0 when not set).
+    pub fn run_speed(&self) -> f32 {
+        self.state.borrow().abilities.run.unwrap_or(1.0)
+    }
+
+    fn keep(&self, f: impl FnOnce(&mut Abilities)) {
+        let mut state = self.state.borrow_mut();
+        let a = &mut state.abilities;
+        f(a);
+        (a.ped, a.slot, a.checked) = (self.ptr, self.slot, self.now);
+    }
+
     /// Whether the player takes no damage (set with [`Player::set_invincible`], or by the game).
     pub fn is_invincible(&self) -> Result<bool> {
         let ped = self.live()?;
@@ -506,5 +839,54 @@ impl Vehicle<'_> {
 
     pub fn model(&self) -> Result<Model> {
         Ok(Model::from_hash(unsafe { engine::model_of(self.live()?) }))
+    }
+
+    /// Repairs the vehicle fully and cleans it, the way the game's own repair does. The repair
+    /// shows on the next frame.
+    pub fn repair(&self) -> Result<()> {
+        // SAFETY: `live` checked the vehicle.
+        unsafe { engine::repair_vehicle(self.live()?) };
+        Ok(())
+    }
+
+    /// Puts the vehicle back on its wheels on the ground, keeping its heading.
+    pub fn flip_upright(&self) -> Result<()> {
+        // SAFETY: `live` checked the vehicle.
+        if unsafe { engine::flip_upright(self.live()?) } {
+            Ok(())
+        } else {
+            Err(Error::Refused("this kind of vehicle can't be flipped"))
+        }
+    }
+
+    /// Sends the vehicle forward at `speed` metres per second (e.g. 40.0 for about 145 km/h).
+    pub fn boost(&self, speed: f32) -> Result<()> {
+        if !speed.is_finite() || !(0.0..=150.0).contains(&speed) {
+            return Err(Error::InvalidArgument("the speed is 0 to 150 m/s"));
+        }
+        // SAFETY: `live` checked the vehicle.
+        if unsafe { engine::set_forward_speed(self.live()?, speed) } {
+            Ok(())
+        } else {
+            Err(Error::Refused("the vehicle has no physics"))
+        }
+    }
+
+    /// Makes the vehicle take no damage (`true`) or normal damage again (`false`). The game keeps
+    /// the setting for as long as the vehicle exists.
+    pub fn set_invincible(&self, on: bool) -> Result<()> {
+        let bits = if on { viper_rt::layout::game::VEH_DAMAGE_PROOF_ALL } else { 0 };
+        // SAFETY: `live` checked the vehicle.
+        if unsafe { engine::set_vehicle_damage_proof(self.live()?, bits) } {
+            Ok(())
+        } else {
+            Err(Error::Refused("the vehicle has no damage state"))
+        }
+    }
+
+    /// Whether the vehicle takes no damage.
+    pub fn is_invincible(&self) -> Result<bool> {
+        // SAFETY: `live` checked the vehicle.
+        Ok(unsafe { engine::vehicle_damage_proof(self.live()?) } == Some(viper_rt::layout::game::VEH_DAMAGE_PROOF_ALL))
     }
 }

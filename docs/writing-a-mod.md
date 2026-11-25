@@ -139,15 +139,14 @@ Headings are radians, 0 = north, counter-clockwise; `Vec3` is x east, y north, z
 
 ### Models and weapons
 
-* `weapon!("WEAPON_PISTOL")` hashes the name at compile time. `Weapon::from_name(s)` does the same
-  at run time (for names from the config).
-* Weapon names are 32-bit, case-insensitive name hashes, the same values the game's weapon and
-  item tables use. Which weapon names exist in this game is data, so check the log if a give fails
-  with `UnknownWeapon`.
-* Models are 64-bit hashes: `vehicle!(0x…)` or `Model::from_hash(h)`. The game's model-name hash is
-  not known, so models can't be named in source. Read one from an entity (`vehicle.model()`), let
-  the player put one in the config, or use `viper::vehicle::CHEAT_TABLE`: the eight vehicle models
-  the game's built-in cheats spawn (their names are unknown).
+* `g.vehicle_models()` lists every vehicle the game has, with the name and make it shows (in the
+  player's language); `g.find_vehicle_models("banshee")` searches them (`viper::catalog::search`).
+  Each gives a `Model` to spawn.
+* `g.weapons()` lists every weapon the game defines as an item, with its name and group;
+  `player.can_take_weapon(w)` says whether the player can carry it now.
+* Models are 64-bit hashes and weapons 32-bit hashes (`Model::from_hash`, `Weapon::from_hash`), so
+  a config can also name them by hash. Weapon names from earlier games (such as `WEAPON_PISTOL`)
+  don't exist in this one: look weapons up with `g.weapons()` instead of `weapon!`.
 
 ### Errors
 

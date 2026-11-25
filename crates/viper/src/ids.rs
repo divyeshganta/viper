@@ -47,7 +47,8 @@ pub mod vehicle {
     };
 }
 
-/// A weapon, by its name hash (`WEAPON_PISTOL` = `0x1B06D571`).
+/// A weapon, by its 32-bit item hash. [`Game::weapons`](crate::Game::weapons) lists the game's weapons
+/// with their names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Weapon(u32);
 
@@ -71,7 +72,8 @@ impl fmt::Display for Weapon {
     }
 }
 
-/// A weapon by name, hashed at compile time: `weapon!("WEAPON_PISTOL")`.
+/// A weapon by its internal item name, hashed at compile time. The names aren't known for this game
+/// (those of earlier games don't exist in it), so prefer [`Game::weapons`](crate::Game::weapons).
 #[macro_export]
 macro_rules! weapon {
     ($name:literal) => {{

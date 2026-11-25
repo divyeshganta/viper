@@ -43,7 +43,10 @@ macro_rules! game_fn {
         let s: Site = $site;
         debug_assert!(s.is_known());
         // SAFETY: the patcher verified the function's bytes for this build.
-        unsafe { core::mem::transmute::<usize, extern "C" fn($($a),*) $(-> $r)?>(game_addr(s.rva)) }
+        // Also used inside unsafe blocks, where this inner block is redundant.
+        #[allow(unused_unsafe)]
+        let f = unsafe { core::mem::transmute::<usize, extern "C" fn($($a),*) $(-> $r)?>(game_addr(s.rva)) };
+        f
     }};
 }
 
@@ -207,6 +210,345 @@ impl Pool {
                 .collect()
         }
     }
+}
+
+// --- World -------------------------------------------------------------------------------------------------
+
+/// The game clock's hour and minute.
+pub fn clock() -> (u32, u32) {
+    // SAFETY: the clock struct is pinned by a verified site.
+    unsafe {
+        let c = game_addr(g::GAME_CLOCK);
+        (rd::<u32>(c + g::CLOCK_HOUR), rd::<u32>(c + g::CLOCK_MINUTE))
+    }
+}
+
+/// Sets the game clock (`hour` < 24, `minute` < 60).
+pub fn set_clock(hour: u32, minute: u32) {
+    game_fn!(g::CLOCK_SET_TIME, fn(i32, i32, i32))(hour as i32, minute as i32, 0);
+}
+
+/// Whether the clock is stopped by the script flag.
+pub fn clock_frozen() -> bool {
+    // SAFETY: pinned by a verified site.
+    unsafe { rd::<u8>(game_addr(g::CLOCK_PAUSED_BY_SCRIPT)) & 1 != 0 }
+}
+
+/// Stops (or restarts) the game clock.
+pub fn set_clock_frozen(frozen: bool) {
+    // SAFETY: pinned by a verified site; a flag byte the game reads each frame.
+    unsafe { *(game_addr(g::CLOCK_PAUSED_BY_SCRIPT) as *mut u8) = frozen as u8 };
+}
+
+/// The weather types the game has, by name hash, in its own order.
+pub fn weather_types() -> Vec<u32> {
+    // SAFETY: pinned by verified sites; entries are game data.
+    unsafe {
+        let count = rd::<u32>(game_addr(g::WEATHER_COUNT)) as usize;
+        let types = rd::<usize>(game_addr(g::WEATHER_TYPES));
+        if types == 0 {
+            return Vec::new();
+        }
+        (0..count.min(64)).map(|i| rd::<u32>(types + g::WEATHER_TYPE_SIZE * i)).collect()
+    }
+}
+
+/// The game's index for weather `hash` (types can stand in for others), if it has one.
+pub fn weather_index(hash: u32) -> Option<u32> {
+    let idx = game_fn!(g::WEATHER_INDEX, fn(u32) -> i32)(hash);
+    u32::try_from(idx).ok().filter(|&i| (i as usize) < weather_types().len())
+}
+
+/// The index of the weather held with [`set_weather`], if any.
+pub fn persisting_weather_index() -> Option<u32> {
+    // SAFETY: pinned by a verified site.
+    u32::try_from(unsafe { rd::<i32>(game_addr(g::WEATHER_PERSIST)) }).ok()
+}
+
+/// The weather type held with [`set_weather`], if any.
+pub fn persisting_weather() -> Option<u32> {
+    // SAFETY: pinned by verified sites.
+    unsafe {
+        let i = rd::<i32>(game_addr(g::WEATHER_PERSIST));
+        let types = weather_types();
+        usize::try_from(i).ok().and_then(|i| types.get(i).copied())
+    }
+}
+
+/// Changes the weather to `hash` now and holds it. `false` if the game has no such type.
+pub fn set_weather(hash: u32) -> bool {
+    let Some(idx) = weather_index(hash) else { return false };
+    game_fn!(g::WEATHER_RESET_FORCED, fn(u8))(1);
+    game_fn!(g::WEATHER_SET_NOW_PERSIST, fn(u32, u8))(idx, 0);
+    true
+}
+
+/// Lets the weather follow its natural cycle again.
+pub fn clear_weather() {
+    game_fn!(g::WEATHER_CLEAR_PERSIST, fn())();
+}
+
+/// Sets the game's time scale (1.0 normal, smaller is slower). `false` while another system owns
+/// time warping.
+pub fn set_time_scale(scale: f32) -> bool {
+    // SAFETY: pinned by a verified site.
+    if unsafe { rd::<u8>(game_addr(g::TIME_WARP_BLOCKED)) } != 0 {
+        return false;
+    }
+    game_fn!(g::TIME_SCALE_SET, fn(f32))(scale.clamp(0.05, 1.0));
+    true
+}
+
+/// The player's map waypoint (x, y), if one is set.
+pub fn waypoint() -> Option<(f32, f32)> {
+    // SAFETY: pinned by a verified site; plain reads of the waypoint slot.
+    unsafe {
+        let m = rd::<usize>(game_addr(g::WAYPOINT_MGR));
+        if m == 0 || (rd::<usize>(m + g::waypoint::BLIP) == 0 && rd::<u8>(m + g::waypoint::SET_FLAG) == 0) {
+            return None;
+        }
+        let (x, y) = (rd::<f32>(m + g::waypoint::X), rd::<f32>(m + g::waypoint::Y));
+        (x.is_finite() && y.is_finite()).then_some((x, y))
+    }
+}
+
+/// The terrain height at (x, y) from the height map (`None` while it isn't loaded).
+pub fn terrain_height(x: f32, y: f32) -> Option<f32> {
+    let h = game_fn!(g::HEIGHTMAP_HEIGHT, fn(f32, f32) -> f32)(x, y);
+    (h != 0.0 && h.is_finite()).then_some(h)
+}
+
+/// The ground height below `from`, if its collision is loaded.
+pub fn ground_z(from: Vec3) -> Option<f32> {
+    #[repr(C, align(16))]
+    struct Float4([f32; 4]);
+    let pos = Float4([from.x, from.y, from.z, 0.0]);
+    let mut z = 0.0f32;
+    let mut normal = Float4([0.0; 4]);
+    let found = game_fn!(g::GROUND_Z, fn(*const Float4, *mut f32, *mut Float4) -> bool)(&pos, &mut z, &mut normal);
+    (found && z.is_finite()).then_some(z)
+}
+
+/// Whether an entity is ambient (spawned by the world, not by a mission or for the player).
+///
+/// # Safety
+/// `ent` must be a live ped or vehicle.
+pub unsafe fn is_ambient(ent: usize) -> bool {
+    let population = (rd::<u32>(ent + g::ENTITY_POPULATION) >> 18) & 0xF;
+    (1..=5).contains(&population) && game_fn!(g::ENTITY_SCRIPT_OWNER, fn(usize) -> usize)(ent) == 0
+}
+
+/// Queues the ambient vehicles and peds within `radius` m of `center` for deletion, skipping the
+/// player, `keep` (e.g. the player's vehicle), and anything a mission owns. Returns (vehicles, peds).
+///
+/// # Safety
+/// `keep` may be 0; otherwise a live vehicle.
+pub unsafe fn clear_area(center: Vec3, radius: f32, player: usize, keep: usize) -> (u32, u32) {
+    // Ped deletion does some cleanup at once, alongside the game's own thread: a few per call.
+    const MAX_VEHICLES: u32 = 30;
+    const MAX_PEDS: u32 = 10;
+    let r2 = radius * radius;
+    let near = |e: usize| {
+        let p = position(e);
+        let (dx, dy, dz) = (p.x - center.x, p.y - center.y, p.z - center.z);
+        dx * dx + dy * dy + dz * dz <= r2
+    };
+    let (mut vehicles, mut peds) = (0, 0);
+    let delete_vehicle = game_fn!(g::VEHICLE_DELETE, fn(usize, u32));
+    let occupied = game_fn!(g::VEHICLE_NONRANDOM_OCCUPANT, fn(u32) -> bool);
+    for v in Pool::Vehicles.live() {
+        if vehicles >= MAX_VEHICLES {
+            break;
+        }
+        if v != keep && near(v) && is_ambient(v) && !occupied(entity_id(v)) {
+            delete_vehicle(v, 0);
+            vehicles += 1;
+        }
+    }
+    let deletable = game_fn!(g::PED_CAN_BE_DELETED, fn(usize, u8, u8, u8, u8, u8, u8) -> bool);
+    let delete_ped = game_fn!(g::PED_DELETE, fn(usize));
+    for p in Pool::Peds.live() {
+        if peds >= MAX_PEDS {
+            break;
+        }
+        if p != player && near(p) && is_ambient(p) && deletable(p, 0, 0, 0, 0, 0, 0) {
+            delete_ped(p);
+            peds += 1;
+        }
+    }
+    (vehicles, peds)
+}
+
+// --- Vehicles ----------------------------------------------------------------------------------------------
+
+/// Repairs the vehicle fully (the game applies it on the next frame), restores every part and
+/// cleans it.
+///
+/// # Safety
+/// `veh` must be a live `CVehicle`.
+pub unsafe fn repair_vehicle(veh: usize) {
+    game_fn!(g::VEHICLE_REQUEST_FIX, fn(usize))(veh);
+    let parts = game_fn!(g::VEHICLE_PART_HEALTH, fn(u32) -> usize)(entity_id(veh));
+    if parts != 0 {
+        let count = rd::<u32>(parts + g::VEH_PARTS_COUNT) as usize;
+        let list = rd::<usize>(parts + g::VEH_PARTS);
+        if list != 0 {
+            let restore = game_fn!(g::VEHICLE_PART_RESTORE, fn(usize));
+            for i in 0..count.min(256) {
+                restore(list + g::VEH_PART_SIZE * i);
+            }
+        }
+    }
+    let drawable = rd::<usize>(veh + g::ENTITY_DRAWABLE);
+    if drawable != 0 {
+        let params = game_fn!(g::ENTITY_SHADER_PARAMS, fn(usize) -> usize)(drawable);
+        if params != 0 {
+            game_fn!(g::SHADER_SET_DIRT, fn(usize, f32, u8))(params, 0.0, 0);
+        }
+    }
+}
+
+/// Puts the vehicle back on its wheels, keeping its heading. `false` if this vehicle class doesn't
+/// use the expected heading setter.
+///
+/// # Safety
+/// `veh` must be a live `CVehicle`.
+pub unsafe fn flip_upright(veh: usize) -> bool {
+    let vt = rd::<usize>(veh);
+    let slot = rd::<usize>(vt + g::VT_SET_HEADING as usize);
+    if slot != game_addr(g::CVEHICLE_SET_HEADING.rva) {
+        return false;
+    }
+    let heading = heading(veh);
+    let set_heading: extern "C" fn(usize, f32) = core::mem::transmute(slot);
+    set_heading(veh, heading);
+    game_fn!(g::VEHICLE_PLACE_ON_GROUND, fn(usize))(veh);
+    true
+}
+
+/// Sets the vehicle moving at `speed` m/s along its forward direction.
+///
+/// # Safety
+/// `veh` must be a live `CVehicle`.
+pub unsafe fn set_forward_speed(veh: usize, speed: f32) -> bool {
+    #[repr(C, align(16))]
+    struct Float4([f32; 4]);
+    let phys = game_fn!(g::PHYSICS_COMPONENT, fn(u32) -> usize)(entity_id(veh));
+    if phys == 0 {
+        return false;
+    }
+    let f = rd::<[f32; 4]>(veh + entity::FORWARD);
+    let v = Float4([f[0] * speed, f[1] * speed, f[2] * speed, 0.0]);
+    game_fn!(g::PHYSICS_SET_VELOCITY, fn(usize, *const Float4))(phys, &v);
+    true
+}
+
+/// The vehicle's damage-proof bits, or `None` if it has no health component.
+///
+/// # Safety
+/// `veh` must be a live `CVehicle`.
+pub unsafe fn vehicle_damage_proof(veh: usize) -> Option<u8> {
+    let hc = game_fn!(g::HEALTH_COMPONENT, fn(u32) -> usize)(entity_id(veh));
+    (hc != 0).then(|| rd::<u8>(hc + g::VEH_DAMAGE_PROOF))
+}
+
+/// Sets the vehicle's damage-proof bits (all of [`g::VEH_DAMAGE_PROOF_ALL`]: no damage at all).
+/// `false` if it has no health component.
+///
+/// # Safety
+/// `veh` must be a live `CVehicle`.
+pub unsafe fn set_vehicle_damage_proof(veh: usize, bits: u8) -> bool {
+    let world = rd::<usize>(game_addr(g::ECS_WORLD));
+    if world == 0 {
+        return false;
+    }
+    let hc = game_fn!(g::HEALTH_COMPONENT_CREATE, fn(usize, usize) -> usize)(world, veh);
+    if hc == 0 {
+        return false;
+    }
+    let b = (hc + g::VEH_DAMAGE_PROOF) as *mut u8;
+    *b = (*b & !g::VEH_DAMAGE_PROOF_ALL) | (bits & g::VEH_DAMAGE_PROOF_ALL);
+    true
+}
+
+// --- Player abilities ------------------------------------------------------------------------------------
+
+/// The ped's death state ([`g::death_state`]).
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn death_state(ped: usize) -> u8 {
+    game_fn!(g::PED_DEATH_STATE, fn(u32) -> u8)(entity_id(ped))
+}
+
+/// Heals the ped to full health, getting it up first if it is downed. `false` if it is dying or
+/// dead (a heal doesn't bring it back).
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn heal(ped: usize) -> bool {
+    match death_state(ped) {
+        s if s >= g::death_state::DYING => return false,
+        g::death_state::DOWNED => {
+            game_fn!(g::PED_REVIVE_DOWNED, fn(usize))(ped);
+            game_fn!(g::PED_SET_DOWNED, fn(usize, u32))(ped, 0);
+        }
+        _ => {}
+    }
+    let max = game_fn!(g::PED_GET_MAX_HEALTH, fn(usize) -> f32)(ped);
+    game_fn!(g::PED_SET_HEALTH, fn(usize, f32, u8))(ped, max, 1);
+    true
+}
+
+/// Infinite ammo: shots use no ammo (so weapons never reload) and reserve ammo never runs out.
+/// `false` if the ped has no inventory.
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn set_infinite_ammo(ped: usize, on: bool) -> bool {
+    let inv = inventory(ped);
+    if inv == 0 {
+        return false;
+    }
+    game_fn!(g::INV_SET_INFINITE_CLIP, fn(usize, u8))(inv + inv::QUERY, on as u8);
+    game_fn!(g::INV_SET_INFINITE_AMMO, fn(usize, u8))(inv + inv::QUERY, on as u8);
+    let comp = game_fn!(g::PED_COMPONENT_15, fn(usize) -> usize)(ped);
+    if comp != 0 {
+        let flags = (comp + g::PED_COMP15_FLAGS) as *mut u32;
+        let bit = g::PED_COMP15_INFINITE_CLIP;
+        *flags = if on { *flags | bit } else { *flags & !bit };
+    }
+    true
+}
+
+/// Whether the ped's stamina never drains.
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn infinite_stamina(ped: usize) -> bool {
+    game_fn!(g::PED_INFINITE_STAMINA, fn(usize) -> bool)(ped)
+}
+
+/// Makes the ped's stamina never drain (or drain normally again).
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn set_infinite_stamina(ped: usize, on: bool) {
+    game_fn!(g::PED_SET_CONFIG_FLAG, fn(usize, u32, u8))(ped, g::CONFIG_FLAG_INFINITE_STAMINA, on as u8);
+}
+
+/// Sets the player's sprint multiplier (clamped to 0..=[`g::RUN_MULTIPLIER_MAX`]). `false` if the
+/// ped has no player component.
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn set_run_multiplier(ped: usize, mult: f32) -> bool {
+    let comp = game_fn!(g::PED_COMPONENT_51, fn(u32) -> usize)(entity_id(ped));
+    if comp == 0 {
+        return false;
+    }
+    *((comp + g::PLAYER_RUN_MULTIPLIER) as *mut f32) = mult.clamp(0.0, g::RUN_MULTIPLIER_MAX);
+    true
 }
 
 // --- Damage ----------------------------------------------------------------------------------------------
@@ -438,15 +780,82 @@ pub unsafe fn ped_vehicle(ped: usize) -> Option<usize> {
 /// # Safety
 /// `ped` and `veh` must be a live `CPed` and `CVehicle`.
 pub unsafe fn seat_ped(ped: usize, veh: usize, seat: u32) -> bool {
-    let comp = game_fn!(g::PED_VEHICLE_COMPONENT, fn(usize) -> usize)(ped);
-    if comp == 0 {
-        return false;
-    }
-    game_fn!(g::SET_PED_IN_VEHICLE, fn(usize, usize, u32, u64, f32))(comp, veh, seat, g::SET_IN_VEHICLE_WARP, -1.0);
-    true
+    // The game's own command: clears the ped's tasks first, which a direct seat call doesn't.
+    game_fn!(g::PED_INTO_VEHICLE, fn(usize, usize, u8, u32))(ped, veh, 0, seat);
+    ped_vehicle(ped) == Some(veh)
 }
 
 // --- Weapons -------------------------------------------------------------------------------------------
+
+/// A weapon item the game defines: its hash, display-name label and group hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponEntry {
+    pub hash: u32,
+    pub name_label: u32,
+    pub group: u32,
+}
+
+/// Every weapon item the game defines (weapons that are items, so they can be in an inventory).
+pub fn weapon_items() -> Vec<WeaponEntry> {
+    // SAFETY: the registry is pinned by a verified read site; entries are game data, read in place.
+    unsafe {
+        let registry = rd::<usize>(game_addr(g::ITEMDEF_REGISTRY));
+        if registry == 0 {
+            return Vec::new();
+        }
+        let entries = rd::<usize>(registry + g::ITEMDEF_ENTRIES);
+        let count = rd::<u16>(registry + g::ITEMDEF_COUNT) as usize;
+        if entries == 0 {
+            return Vec::new();
+        }
+        let find = game_fn!(g::WEAPON_INFO_FIND, fn(u32) -> usize);
+        let label = game_fn!(g::ITEMDEF_NAME_LABEL, fn(u32, *mut u32, u8) -> bool);
+        let mut out = Vec::new();
+        for i in 0..count {
+            let rec = entries + g::ITEMDEF_ENTRY_SIZE * i + g::ITEMDEF_ENTRY_REC;
+            if rd::<u32>(rec + g::ITEMDEF_REC_TYPE) != g::ITEM_TYPE_WEAPON {
+                continue;
+            }
+            let hash = rd::<u32>(rec + g::ITEMDEF_REC_HASH);
+            if g::HIDDEN_WEAPONS.contains(&hash) {
+                continue;
+            }
+            let info = find(hash);
+            if info == 0 {
+                continue;
+            }
+            let data = rd::<usize>(info + g::WEAPON_INFO_DATA);
+            let group = if data == 0 { 0 } else { rd::<u32>(data + g::WEAPON_DATA_GROUP) };
+            let mut name_label = hash;
+            label(hash, &mut name_label, 0);
+            out.push(WeaponEntry { hash, name_label, group });
+        }
+        out
+    }
+}
+
+/// Whether the ped can take the weapon now (it fits, and it doesn't have it already).
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn can_take_weapon(ped: usize, hash: u32) -> bool {
+    let inv = inventory(ped);
+    let info = game_fn!(g::WEAPON_INFO_FIND, fn(u32) -> usize)(hash);
+    inv != 0 && info != 0 && game_fn!(g::INV_CAN_ADD_WEAPON, fn(usize, usize, u8) -> bool)(inv + inv::QUERY, info, 0)
+}
+
+/// Shows a short message on screen. `false` if the game's message queue isn't up.
+pub fn show_text(text: &str) -> bool {
+    // SAFETY: the queue global is pinned by a verified read site.
+    let queue = unsafe { rd::<usize>(game_addr(g::UI_MSG_QUEUE)) };
+    if queue == 0 {
+        return false;
+    }
+    let mut s: Vec<u8> = text.bytes().filter(|&b| b != 0).take(250).collect();
+    s.push(0);
+    game_fn!(g::UI_SHOW_TEXT, fn(usize, *const u8))(queue, s.as_ptr());
+    true
+}
 
 /// Whether the game defines a weapon (by its joaat name hash), whether or not its data is loaded.
 pub fn weapon_exists(hash: u32) -> bool {
