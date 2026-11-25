@@ -1,0 +1,128 @@
+# Builds the player download on a version tag (v*): viper.exe (the patcher with the example trainer
+# and VIctory built in, see crates/viper-play) in a zip with its README and licenses, and publishes
+# it on the releases page together with the VIctory source it was built from.
+#
+# Installed copies update themselves from the newest release (docs/releasing.md), so it also
+# publishes every package file as its own asset, update-v1.toml (the files, their URLs and SHA-256s)
+# and store-v1.toml (the mod store index, with the example mods built here), each with its Ed25519
+# signature. Signing needs the release key in the VIPER_SIGNING_KEY secret.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Must match the rev in crates/viper-play/Cargo.toml (a public upstream commit).
+  VICTORY_REPO: Marvisak/VIctory
+  VICTORY_REF: 13f91caee25f2fdf2c062be5f7a27f058e51cbca
+  # Short build paths without a user name: they end up in the binary (VIctory's source-tree check).
+  CARGO_HOME: C:\vb\cargo
+  CARGO_TARGET_DIR: C:\vb\target
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - name: The tag is the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "$GITHUB_REF_NAME" = "v$version" || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1; }
+      - name: Example trainer
+        working-directory: mods/examples/trainer
+        run: cargo build --release
+      # Like the trainer: no RUSTFLAGS, which would replace the mod's own link flags.
+      - name: Example store mod (waypoint)
+        working-directory: mods/examples/waypoint
+        run: cargo build --release
+      - name: "viper.exe (static C runtime: needs nothing but Windows)"
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static --remap-path-prefix=${{ github.workspace }}=viper --remap-path-prefix=C:\vb\cargo=cargo
+        run: |
+          export VIPER_DEFAULT_MOD="$(cygpath -w "$CARGO_TARGET_DIR")\\x86_64-pc-windows-msvc\\release\\viper_trainer.dll"
+          ls "$VIPER_DEFAULT_MOD" || export VIPER_DEFAULT_MOD="$PWD/mods/examples/trainer/target/x86_64-pc-windows-msvc/release/viper_trainer.dll"
+          cargo build --release --locked -p viper-play
+      - run: cargo test --workspace --locked
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          pkg=viper-$version-windows
+          mkdir -p "$pkg/mods"
+          cp "$(cygpath "$CARGO_TARGET_DIR")/release/viper.exe" mods/examples/trainer/viper.toml "$pkg/"
+          trainer="$(cygpath "$CARGO_TARGET_DIR")/x86_64-pc-windows-msvc/release/viper_trainer.dll"
+          [ -f "$trainer" ] || trainer=mods/examples/trainer/target/x86_64-pc-windows-msvc/release/viper_trainer.dll
+          cp "$trainer" "$pkg/mods/"
+          echo "pkg=$pkg" >> "$GITHUB_ENV"
+          sed 's/\r*$/\r/' docs/install-windows.txt > "$pkg/README.txt"
+          cp LICENSE "$pkg/LICENSE-VIper-LGPL-2.1.txt"
+          cp crates/viper/menu/DejaVu-LICENSE "$pkg/DejaVu-LICENSE.txt"
+          curl -fsSL "https://raw.githubusercontent.com/$VICTORY_REPO/$VICTORY_REF/LICENSE" -o "$pkg/LICENSE-GPL-3.0.txt"
+          printf '%s\r\n' \
+            "viper.exe is VIper (LGPL-2.1-or-later) linked with VIctory (GPL-3.0-or-later); as a whole it" \
+            "is licensed GPL-3.0-or-later (LICENSE-GPL-3.0.txt). Complete source:" \
+            "  VIper:   https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA" \
+            "  VIctory: https://github.com/$VICTORY_REPO/tree/$VICTORY_REF (unmodified;" \
+            "           also attached to this release as victory-src-$VICTORY_REF.tar.gz)" \
+            > "$pkg/SOURCE.txt"
+          (cd "$pkg" && 7z a -tzip -mx=9 "../$pkg.zip" . >/dev/null)
+          git clone -q "https://github.com/$VICTORY_REPO" victory-src
+          git -C victory-src archive --format=tar.gz --prefix=victory/ -o "../victory-src-$VICTORY_REF.tar.gz" "$VICTORY_REF"
+          ls -l "$pkg.zip" "$pkg/viper.exe"
+      - name: Update manifest and store index
+        env:
+          VIPER_SIGNING_KEY: ${{ secrets.VIPER_SIGNING_KEY }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="${GITHUB_REF_NAME}"
+          case "$tag" in v*) ;; *) tag="v$version" ;; esac
+          mkdir -p dist release-assets
+          waypoint="$(cygpath "$CARGO_TARGET_DIR")/x86_64-pc-windows-msvc/release/viper_waypoint.dll"
+          [ -f "$waypoint" ] || waypoint=mods/examples/waypoint/target/x86_64-pc-windows-msvc/release/viper_waypoint.dll
+          cp "$waypoint" dist/
+          vr="cargo run -q --release --locked -p viper-release --"
+          $vr update-manifest --version "$version" \
+            --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag" \
+            --out release-assets/update-v1.toml "$pkg"
+          $vr store-index --source store/mods.toml --tag "$tag" --out release-assets/store-v1.toml
+          if [ -n "$VIPER_SIGNING_KEY" ]; then
+            $vr sign release-assets/update-v1.toml release-assets/store-v1.toml
+          elif [ "${GITHUB_REF_TYPE}" = tag ]; then
+            echo "VIPER_SIGNING_KEY is not set: installed copies would refuse this release's updates" >&2
+            exit 1
+          else
+            echo "VIPER_SIGNING_KEY is not set: update-v1.toml and store-v1.toml are left unsigned" >&2
+          fi
+          # Every package file as its own asset (flat names), and the store mods.
+          find "$pkg" -type f -exec cp {} release-assets/ \;
+          cp dist/viper_waypoint.dll release-assets/
+          ls -l release-assets
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "VIper $GITHUB_REF_NAME" \
+            --notes-file docs/install-windows.txt \
+            viper-*-windows.zip "victory-src-$VICTORY_REF.tar.gz" release-assets/*
+      - name: Keep the zip (manual runs)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: viper-windows
+          path: |
+            viper-*-windows.zip
+            release-assets/

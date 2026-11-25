@@ -1,0 +1,25 @@
+[package]
+name = "viper-play"
+description = "viper.exe: finds your copy of the game, patches it with the built-in mod and runs it with VIctory, in one file."
+version.workspace = true
+edition.workspace = true
+# Links VIctory (GPL-3.0-or-later), so this program as a whole is GPL-3.0-or-later.
+license = "GPL-3.0-or-later"
+repository.workspace = true
+
+[[bin]]
+name = "viper"
+path = "src/main.rs"
+
+[dependencies]
+viper-patch = { path = "../viper-patch" }
+
+# VIctory, unmodified, at the commit this release ships (bump deliberately, after testing).
+[target.'cfg(windows)'.dependencies]
+anyhow = "1"
+victory-core = { git = "https://github.com/Marvisak/VIctory", rev = "13f91caee25f2fdf2c062be5f7a27f058e51cbca" }
+victory-loader = { git = "https://github.com/Marvisak/VIctory", rev = "13f91caee25f2fdf2c062be5f7a27f058e51cbca" }
+victory-hle = { git = "https://github.com/Marvisak/VIctory", rev = "13f91caee25f2fdf2c062be5f7a27f058e51cbca" }
+victory-game = { git = "https://github.com/Marvisak/VIctory", rev = "13f91caee25f2fdf2c062be5f7a27f058e51cbca" }
+# As VIctory's own front end builds it.
+victory-shader = { git = "https://github.com/Marvisak/VIctory", rev = "13f91caee25f2fdf2c062be5f7a27f058e51cbca", features = ["host"] }

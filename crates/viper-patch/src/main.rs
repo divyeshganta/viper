@@ -1,25 +1,34 @@
 use std::path::PathBuf;
 use std::process::exit;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use viper_layout::game::SUPPORTED;
-use viper_patch::{check_game, config_text, inspect, patch, resolve_imports};
+use viper_patch::easy::{default_config, default_mod, default_out, merge_config};
+use viper_patch::{check_game, config_text, find, inspect, patch, resolve_imports};
 use viper_rt::config::Config;
 
 const HELP: &str = "\
 viper-patch: link a VIper mod into your own copy of the game executable
 
 USAGE:
-  viper-patch <game.exe> -o <out.exe> [--mod <mod.dll>] [--config <viper.toml>] [--set KEY=VALUE]...
+  viper-patch                        (or double-click it) find the game and patch it
+  viper-patch [<game.exe>] [-o <out.exe>] [--mod <mod.dll>] [--config <viper.toml>] [--set KEY=VALUE]...
   viper-patch --info <game.exe or patched.exe>
 
 Supports Xbox Series game_scarlett_master.exe 1.0.2.1. The input file is never modified.
 
+Without <game.exe>, the patcher looks for the supported build (by its contents, whatever the file
+is called) next to itself, in the current folder, in its parent folder and in their subfolders; if
+it finds none, it asks you to pick the file. You can also drop the game executable onto viper-patch.exe.
+
 OPTIONS:
-  -o, --out FILE       Where to write the patched executable
+  -o, --out FILE       Where to write the patched executable. Default: <game>_viper.exe next to
+                       the game
   --mod DLL            The mod to link in (a cdylib built with the viper SDK for
                        x86_64-pc-windows-msvc). Default: the example trainer, if this
                        patcher was built with it
-  --config FILE        Embed settings from a viper.toml file
+  --config FILE        Embed settings from a viper.toml file. Default: the example trainer's
+                       settings (its hotkeys), when the built-in mod is used
   --set KEY=VALUE      Embed one setting, e.g. --set keys.spawn_vehicle=Ctrl+F5
                        (applied after --config)
   --info FILE          For an original executable: check it is the supported build.
@@ -29,23 +38,26 @@ At run time, a viper.toml next to the game (if the loader lets the game read it)
 embedded settings. VIper logs to viper.log there.
 ";
 
+/// Set when started without arguments (double-clicked): keep the window open at the end.
+static PAUSE: AtomicBool = AtomicBool::new(false);
+
+fn pause() {
+    if PAUSE.load(Ordering::Relaxed) {
+        eprint!("\nPress Enter to close.");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+
 fn fail(m: impl std::fmt::Display) -> ! {
     eprintln!("error: {m}");
+    pause();
     exit(1)
 }
 
 fn usage(m: impl std::fmt::Display) -> ! {
     eprintln!("error: {m}\n\n{HELP}");
+    pause();
     exit(2)
-}
-
-#[cfg(viper_default_mod)]
-fn default_mod() -> Option<&'static [u8]> {
-    Some(include_bytes!(env!("VIPER_DEFAULT_MOD_PATH")))
-}
-#[cfg(not(viper_default_mod))]
-fn default_mod() -> Option<&'static [u8]> {
-    None
 }
 
 fn read(p: &PathBuf) -> Vec<u8> {
@@ -106,16 +118,40 @@ fn info(path: &PathBuf) {
 }
 
 fn main() {
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    // Asked by the updater before it installs this program: can it start and update itself?
+    if std::env::args().nth(1).as_deref() == Some(viper_patch::update::SELF_TEST_ARG) {
+        match viper_patch::update::self_test(env!("CARGO_PKG_VERSION")) {
+            Ok(line) => {
+                println!("{line}");
+                exit(0)
+            }
+            Err(e) => {
+                eprintln!("self-test failed: {e}");
+                exit(1)
+            }
+        }
+    }
+    if let Some(code) = viper_patch::cli::dispatch(&all) {
+        exit(code);
+    }
+    PAUSE.store(std::env::args_os().len() == 1, Ordering::Relaxed);
+    run();
+    pause();
+}
+
+fn run() {
     let mut args = std::env::args().skip(1);
     let (mut input, mut out, mut mod_path, mut info_path): (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) =
         (None, None, None, None);
     let mut cfg = Config::default();
+    let mut has_config = false;
     let mut sets: Vec<(String, String)> = Vec::new();
     while let Some(a) = args.next() {
         let mut val = |n: &str| args.next().unwrap_or_else(|| usage(format!("{n} needs a value")));
         match a.as_str() {
             "-h" | "--help" => {
-                print!("{HELP}");
+                print!("{HELP}\n{}", viper_patch::cli::HELP);
                 return;
             }
             "-o" | "--out" => out = Some(val("--out").into()),
@@ -124,11 +160,8 @@ fn main() {
             "--config" => {
                 let p = PathBuf::from(val("--config"));
                 let text = String::from_utf8(read(&p)).unwrap_or_else(|_| fail(format!("{} is not UTF-8", p.display())));
-                let (c, problems) = Config::parse(&text);
-                if let Some(p0) = problems.first() {
-                    fail(format!("{}: {p0}", p.display()));
-                }
-                cfg.merge(c);
+                merge_config(&mut cfg, &text, &p.display().to_string()).unwrap_or_else(|e| fail(e));
+                has_config = true;
             }
             "--set" => {
                 let kv = val("--set");
@@ -144,10 +177,31 @@ fn main() {
         info(&p);
         return;
     }
-    let input = input.unwrap_or_else(|| usage("no input executable"));
-    let out = out.unwrap_or_else(|| usage("no output file (-o)"));
+    let input = input.unwrap_or_else(|| match find::game() {
+        Ok(p) => {
+            println!("found the game: {}", p.display());
+            p
+        }
+        Err(e) => fail(e),
+    });
+    let out = match out {
+        Some(o) => o,
+        None => {
+            let o = default_out(&input);
+            // Only replace a file this patcher wrote.
+            if o.exists() && std::fs::read(&o).map_or(true, |b| inspect(&b).is_err()) {
+                fail(format!("{} already exists and is not a VIper-patched executable; pass -o", o.display()));
+            }
+            o
+        }
+    };
     if out.canonicalize().ok().is_some_and(|o| Some(o) == input.canonicalize().ok()) {
         fail("the output would overwrite the input; write to a new file");
+    }
+    if !has_config && mod_path.is_none() {
+        let mut c = default_config().unwrap_or_else(|e| fail(e));
+        c.merge(cfg);
+        cfg = c;
     }
     for (k, v) in sets {
         let key = if k.contains('.') { k } else { format!("viper.{k}") };
@@ -163,7 +217,7 @@ fn main() {
     };
     let (bytes, r) = patch(&exe, &dll, &config, &SUPPORTED).unwrap_or_else(|e| fail(e));
     std::fs::write(&out, &bytes).unwrap_or_else(|e| fail(format!("cannot write {}: {e}", out.display())));
-    println!("wrote {} ({} bytes)", out.display(), bytes.len());
+    println!("wrote {} ({} bytes): run this one instead of the original", out.display(), bytes.len());
     println!(
         "  mod: {}",
         mod_path

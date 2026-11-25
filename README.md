@@ -67,8 +67,18 @@ example mod, then builds `viper-patch` with that mod built in as its default.
 
 ## Use
 
+On Windows, download `viper-<version>-windows.zip` from the releases page and put `viper.exe` in the
+game folder. Double-clicking it finds the supported build by its contents (or asks you to pick the
+`.exe`), writes `<game>_viper.exe` next to it with the trainer and its hotkeys, and runs it with
+[VIctory](https://github.com/Marvisak/VIctory), which is built into `viper.exe`
+(`crates/viper-play`; GPL-3.0-or-later as a whole). Details: `docs/install-windows.txt` (the
+README.txt in the zip). Releases are built by `.github/workflows/release.yml`.
+
+From a terminal:
+
 ```sh
 dist/viper-patch --info game_scarlett_master.exe          # is this the supported build?
+dist/viper-patch                                          # find the game, patch it
 dist/viper-patch game_scarlett_master.exe -o game_modded.exe \
     [--mod path/to/your_mod.dll] [--config viper.toml] [--set keys.spawn_vehicle=Ctrl+F5]
 dist/viper-patch --info game_modded.exe                   # what a patched executable carries

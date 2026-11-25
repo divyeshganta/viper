@@ -19,7 +19,16 @@
 //!
 //! The input is never modified; the result is a new file.
 
+pub mod cli;
+pub mod easy;
+pub mod fetch;
+pub mod find;
+pub mod mods;
 pub mod pe;
+pub mod prompt;
+pub mod signed;
+pub mod store;
+pub mod update;
 
 use std::collections::BTreeSet;
 
@@ -34,12 +43,33 @@ use viper_rt::keys::parse_binding;
 /// Read, write, execute; initialized data; code.
 const SECTION_FLAGS: u32 = 0xE000_0060;
 
+/// One mod to link: its DLL, a name for messages, and the settings to embed for it.
+#[derive(Debug, Clone)]
+pub struct ModInput<'a> {
+    pub name: String,
+    pub dll: &'a [u8],
+    pub config: String,
+}
+
+/// Where [`patch_mods`] put one mod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedMod {
+    pub name: String,
+    pub rva: u32,
+    pub size: u32,
+    pub hook_entry: u32,
+}
+
 /// What [`patch`] did.
 #[derive(Debug, Clone, Default)]
 pub struct Report {
     pub section_rva: u32,
     pub section_size: u32,
+    /// Size of the first mod's image.
     pub mod_size: u32,
+    /// Every mod, in chain order: the hook reaches the first, each continues into the next, the
+    /// last continues into the game.
+    pub mods: Vec<LinkedMod>,
     pub hook_site: u32,
     pub hook_entry: u32,
     pub hook_resume: u32,
@@ -256,6 +286,30 @@ fn function_unwind(pe: &Pe, exe: &[u8], rva: u32, size: u32, begin: u32) -> Resu
 /// Produces the patched executable: `exe` with `mod_dll` linked in and `config` (viper.toml text)
 /// embedded.
 pub fn patch(exe: &[u8], mod_dll: &[u8], config: &str, build: &Build) -> Result<(Vec<u8>, Report)> {
+    patch_mods(
+        exe,
+        &[ModInput {
+            name: "mod".into(),
+            dll: mod_dll,
+            config: config.into(),
+        }],
+        build,
+    )
+}
+
+/// Most mods one executable can carry.
+pub const MAX_MODS: usize = 64;
+
+/// Produces the patched executable with every mod in `mods` linked in, in that order. The hook
+/// runs the first mod's hook entry; each mod continues into the next one's, and the last into the
+/// game code, so every mod sees every call.
+pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(Vec<u8>, Report)> {
+    if mods.is_empty() {
+        return fail("no mod to link");
+    }
+    if mods.len() > MAX_MODS {
+        return fail(format!("{} mods; at most {MAX_MODS} can be linked", mods.len()));
+    }
     let pe = check_game(exe, build)?;
     if !build.input_dispatch.is_known() {
         return fail(format!(
@@ -264,12 +318,21 @@ pub fn patch(exe: &[u8], mod_dll: &[u8], config: &str, build: &Build) -> Result<
         ));
     }
     let imports = resolve_imports(&pe, exe)?;
-    let mut m = load_mod(mod_dll)?;
-    if config.len() >= CONFIG_SIZE {
-        return fail(format!("the config is {} bytes; at most {} fit", config.len(), CONFIG_SIZE - 1));
-    }
-    if config.as_bytes().contains(&0) {
-        return fail("the config contains a NUL byte");
+    let mut loaded = Vec::with_capacity(mods.len());
+    for input in mods {
+        let named = |e: Error| if mods.len() > 1 { Error(format!("{}: {}", input.name, e.0)) } else { e };
+        let m = load_mod(input.dll).map_err(named)?;
+        if input.config.len() >= CONFIG_SIZE {
+            return Err(named(Error(format!(
+                "the config is {} bytes; at most {} fit",
+                input.config.len(),
+                CONFIG_SIZE - 1
+            ))));
+        }
+        if input.config.as_bytes().contains(&0) {
+            return Err(named(Error("the config contains a NUL byte".into())));
+        }
+        loaded.push(m);
     }
 
     // Where the new section goes: right after the image.
@@ -283,28 +346,24 @@ pub fn patch(exe: &[u8], mod_dll: &[u8], config: &str, build: &Build) -> Result<
     let base = build.preferred_base;
     let mut new_relocs: Vec<u32> = Vec::new();
 
-    // Relocate the mod for its new home.
-    let delta = (base + s_rva as u64).wrapping_sub(m.pe.image_base);
-    for &(r, ty) in &m.relocs {
-        match ty {
-            pe::REL_ABSOLUTE => {}
-            pe::REL_DIR64 => {
-                let v = u64_at(&m.image, r as usize)?;
-                put_u64(&mut m.image, r as usize, v.wrapping_add(delta));
-                new_relocs.push(s_rva + r);
-            }
-            t => return fail(format!("mod: unsupported relocation type {t} at {r:#x}")),
-        }
+    // Each mod at its own page-aligned offset in the section, in order.
+    let mut offsets = Vec::with_capacity(loaded.len());
+    let mut end = 0usize;
+    for m in &loaded {
+        let off = end.next_multiple_of(pe.section_alignment as usize);
+        offsets.push(off);
+        end = off + m.image.len();
     }
+    let entries: Vec<u32> = loaded.iter().zip(&offsets).map(|(m, &o)| s_rva + o as u32 + m.hook_rva).collect();
 
     // The hook. A branch: its original target becomes the resume address. A prologue: the
-    // relocated instructions go into a trampoline right after the mod image, which becomes the
+    // relocated instructions go into a trampoline right after the mod images, which becomes the
     // resume address.
     let hook = build.input_dispatch;
     let site = hook.site.rva;
     let site_off = pe.offset(site)?;
-    let entry = s_rva + m.hook_rva;
-    let tramp_off = m.image.len().next_multiple_of(16);
+    let entry = entries[0];
+    let tramp_off = end.next_multiple_of(16);
     let (resume, trampoline) = match hook.kind {
         HookKind::Branch => {
             let rel = i32::from_le_bytes(exe[site_off + 1..site_off + 5].try_into().unwrap());
@@ -325,51 +384,75 @@ pub fn patch(exe: &[u8], mod_dll: &[u8], config: &str, build: &Build) -> Result<
         }
     };
 
-    // Fill the link block.
-    let l = m.link_rva as usize;
-    put_u32(&mut m.image, l + lo::LINKED, 1);
-    for (field, value) in [(lo::GAME_BASE, base), (lo::HOOK_RESUME, base + resume as u64)] {
-        put_u64(&mut m.image, l + field, value);
-        new_relocs.push(s_rva + (l + field) as u32);
-    }
-    put_u32(&mut m.image, l + lo::PAYLOAD_RVA, s_rva);
-    put_u32(&mut m.image, l + lo::PAYLOAD_SIZE, m.pe.size_of_image);
-    put_u32(&mut m.image, l + lo::GAME_TIMESTAMP, pe.timestamp);
-    for (i, (_, _, slot)) in imports.iter().enumerate() {
-        let at = l + lo::IMPORTS + 8 * i;
-        put_u64(&mut m.image, at, base + *slot as u64);
-        new_relocs.push(s_rva + at as u32);
-    }
-    let cfg = &mut m.image[l + lo::CONFIG..l + lo::CONFIG + CONFIG_SIZE];
-    cfg.fill(0);
-    cfg[..config.len()].copy_from_slice(config.as_bytes());
-
-    // Exception table: the game's entries, then the mod's (all at higher RVAs, so still sorted).
     let (g_pdata_rva, g_pdata_size) = pe.dir(exe, dir::EXCEPTION)?;
     let mut pdata = if g_pdata_size > 0 {
         pe.bytes(exe, g_pdata_rva, g_pdata_size as usize)?.to_vec()
     } else {
         Vec::new()
     };
-    let mut functions = Vec::new();
-    for i in 0..(m.pdata.1 / 12) as usize {
-        let e = m.pdata.0 as usize + 12 * i;
-        let f = (u32_at(&m.image, e)?, u32_at(&m.image, e + 4)?, u32_at(&m.image, e + 8)?);
-        if f.0 != 0 || f.1 != 0 {
-            functions.push(f);
+    let (mut unwind_added, mut stripped) = (0usize, 0usize);
+    let count = loaded.len() as u32;
+    for (k, m) in loaded.iter_mut().enumerate() {
+        let m_rva = s_rva + offsets[k] as u32;
+        // Relocate the mod for its new home.
+        let delta = (base + m_rva as u64).wrapping_sub(m.pe.image_base);
+        for &(r, ty) in &m.relocs {
+            match ty {
+                pe::REL_ABSOLUTE => {}
+                pe::REL_DIR64 => {
+                    let v = u64_at(&m.image, r as usize)?;
+                    put_u64(&mut m.image, r as usize, v.wrapping_add(delta));
+                    new_relocs.push(m_rva + r);
+                }
+                t => return fail(format!("{}: unsupported relocation type {t} at {r:#x}", mods[k].name)),
+            }
         }
-    }
-    functions.sort_unstable();
-    let (mut seen, mut stripped) = (BTreeSet::new(), 0);
-    for &(begin, end, unwind) in &functions {
-        fix_unwind(&mut m.image, unwind, s_rva, &mut seen, &mut stripped)?;
-        for v in [begin, end, unwind] {
-            pdata.extend_from_slice(&(v + s_rva).to_le_bytes());
+
+        // Fill the link block. Each mod continues into the next; the last into the game.
+        let next = entries.get(k + 1).copied().unwrap_or(resume);
+        let l = m.link_rva as usize;
+        put_u32(&mut m.image, l + lo::LINKED, 1);
+        for (field, value) in [(lo::GAME_BASE, base), (lo::HOOK_RESUME, base + next as u64)] {
+            put_u64(&mut m.image, l + field, value);
+            new_relocs.push(m_rva + (l + field) as u32);
         }
+        put_u32(&mut m.image, l + lo::PAYLOAD_RVA, m_rva);
+        put_u32(&mut m.image, l + lo::PAYLOAD_SIZE, m.pe.size_of_image);
+        put_u32(&mut m.image, l + lo::GAME_TIMESTAMP, pe.timestamp);
+        put_u32(&mut m.image, l + lo::MODS, k as u32 | (count << 16));
+        for (i, (_, _, slot)) in imports.iter().enumerate() {
+            let at = l + lo::IMPORTS + 8 * i;
+            put_u64(&mut m.image, at, base + *slot as u64);
+            new_relocs.push(m_rva + at as u32);
+        }
+        let config = &mods[k].config;
+        let cfg = &mut m.image[l + lo::CONFIG..l + lo::CONFIG + CONFIG_SIZE];
+        cfg.fill(0);
+        cfg[..config.len()].copy_from_slice(config.as_bytes());
+
+        // Exception table: the game's entries, then each mod's (all at higher RVAs, and the mods
+        // in ascending order, so still sorted).
+        let mut functions = Vec::new();
+        for i in 0..(m.pdata.1 / 12) as usize {
+            let e = m.pdata.0 as usize + 12 * i;
+            let f = (u32_at(&m.image, e)?, u32_at(&m.image, e + 4)?, u32_at(&m.image, e + 8)?);
+            if f.0 != 0 || f.1 != 0 {
+                functions.push(f);
+            }
+        }
+        functions.sort_unstable();
+        let mut seen = BTreeSet::new();
+        for &(begin, end, unwind) in &functions {
+            fix_unwind(&mut m.image, unwind, m_rva, &mut seen, &mut stripped)?;
+            for v in [begin, end, unwind] {
+                pdata.extend_from_slice(&(v + m_rva).to_le_bytes());
+            }
+        }
+        unwind_added += functions.len();
     }
     // The trampoline runs the hooked function's own prologue at the same offsets, so the function's
     // unwind data describes it exactly (when its prologue fits in the relocated bytes). It sits after
-    // the mod image, so its entry keeps the table sorted.
+    // the mod images, so its entry keeps the table sorted.
     let mut tramp_unwind = false;
     if let Some(t) = &trampoline {
         if let Some(u) = function_unwind(&pe, exe, g_pdata_rva, g_pdata_size, site)? {
@@ -384,7 +467,11 @@ pub fn patch(exe: &[u8], mod_dll: &[u8], config: &str, build: &Build) -> Result<
     }
 
     // Section contents: mod image | trampoline | exception table | relocation table.
-    let mut sec = m.image.clone();
+    let mut sec = Vec::with_capacity(tramp_off + 0x1000);
+    for (m, &o) in loaded.iter().zip(&offsets) {
+        sec.resize(o, 0);
+        sec.extend_from_slice(&m.image);
+    }
     sec.resize(tramp_off, 0);
     if let Some(t) = &trampoline {
         sec.extend_from_slice(t);
@@ -464,7 +551,19 @@ pub fn patch(exe: &[u8], mod_dll: &[u8], config: &str, build: &Build) -> Result<
     let report = Report {
         section_rva: s_rva,
         section_size: sec.len() as u32,
-        mod_size: m.pe.size_of_image,
+        mod_size: loaded[0].pe.size_of_image,
+        mods: loaded
+            .iter()
+            .zip(&offsets)
+            .zip(mods)
+            .zip(&entries)
+            .map(|(((m, &o), input), &e)| LinkedMod {
+                name: input.name.clone(),
+                rva: s_rva + o as u32,
+                size: m.pe.size_of_image,
+                hook_entry: e,
+            })
+            .collect(),
         hook_site: site,
         hook_entry: entry,
         hook_resume: resume,
@@ -474,7 +573,7 @@ pub fn patch(exe: &[u8], mod_dll: &[u8], config: &str, build: &Build) -> Result<
             unwind: tramp_unwind,
         }),
         relocs_added: new_relocs.len(),
-        unwind_entries_added: functions.len() + tramp_unwind as usize,
+        unwind_entries_added: unwind_added + tramp_unwind as usize,
         handlers_stripped: stripped,
         imports,
     };
@@ -530,18 +629,44 @@ pub fn verify(out: &[u8], r: &Report) -> Result<()> {
     if info.imports.len() != IMPORTS.len() || info.hook_resume != r.hook_resume {
         return fail("output: the link block is incomplete");
     }
+    if info.mods.len() != r.mods.len() {
+        return fail(format!("output: {} link blocks, expected {}", info.mods.len(), r.mods.len()));
+    }
+    for (k, (got, want)) in info.mods.iter().zip(&r.mods).enumerate() {
+        let next = r.mods.get(k + 1).map_or(r.hook_resume, |n| n.hook_entry);
+        if got.rva != want.rva || got.hook_resume != next || got.slot != (k as u16, r.mods.len() as u16) {
+            return fail(format!("output: mod {k} ({}) is not chained as expected", want.name));
+        }
+    }
     Ok(())
+}
+
+/// One linked mod in a patched executable.
+#[derive(Debug, Clone)]
+pub struct ModInfo {
+    pub rva: u32,
+    pub size: u32,
+    /// Where it continues: the next mod's hook entry, or the game code.
+    pub hook_resume: u32,
+    /// `(index, count)`.
+    pub slot: (u16, u16),
+    pub config: String,
 }
 
 /// What a patched executable carries.
 #[derive(Debug, Clone)]
 pub struct Info {
     pub section_rva: u32,
+    /// The first mod.
     pub mod_rva: u32,
     pub mod_size: u32,
     pub game_timestamp: u32,
+    /// Where the last mod continues into the game.
     pub hook_resume: u32,
+    /// The first mod's embedded config.
     pub config: String,
+    /// Every linked mod, in chain order.
+    pub mods: Vec<ModInfo>,
     /// `(dll!function, IAT slot RVA)`.
     pub imports: Vec<(String, u32)>,
 }
@@ -558,32 +683,48 @@ pub fn inspect(exe: &[u8]) -> Result<Info> {
         .get(s.raw_offset as usize..(s.raw_offset + s.raw_size) as usize)
         .ok_or_else(|| Error(".viper runs past the end of the file".into()))?;
     let magic = LINK_MAGIC.to_le_bytes();
-    let mut at = None;
-    for i in (0..data.len().saturating_sub(lo::SIZE)).step_by(8) {
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i + lo::SIZE <= data.len() {
         if data[i..i + 8] == magic && u32_at(data, i + lo::LINKED)? == 1 {
-            at = Some(i);
-            break;
+            blocks.push(i);
+            i += lo::SIZE;
+        } else {
+            i += 8;
         }
     }
-    let l = at.ok_or_else(|| Error("no filled link block in .viper".into()))?;
-    let cfg = &data[l + lo::CONFIG..l + lo::CONFIG + CONFIG_SIZE];
-    let n = cfg.iter().position(|&b| b == 0).unwrap_or(CONFIG_SIZE);
-    let game_base = u64_at(data, l + lo::GAME_BASE)?;
+    let first = *blocks.first().ok_or_else(|| Error("no filled link block in .viper".into()))?;
+    let game_base = u64_at(data, first + lo::GAME_BASE)?;
     let mut imports = Vec::new();
     for (k, (dll, f)) in IMPORTS.iter().enumerate() {
-        let va = u64_at(data, l + lo::IMPORTS + 8 * k)?;
+        let va = u64_at(data, first + lo::IMPORTS + 8 * k)?;
         if va == 0 {
             break;
         }
         imports.push((format!("{dll}!{f}"), va.wrapping_sub(game_base) as u32));
     }
+    let mods = blocks
+        .iter()
+        .map(|&l| {
+            let cfg = &data[l + lo::CONFIG..l + lo::CONFIG + CONFIG_SIZE];
+            let n = cfg.iter().position(|&b| b == 0).unwrap_or(CONFIG_SIZE);
+            Ok(ModInfo {
+                rva: u32_at(data, l + lo::PAYLOAD_RVA)?,
+                size: u32_at(data, l + lo::PAYLOAD_SIZE)?,
+                hook_resume: u64_at(data, l + lo::HOOK_RESUME)?.wrapping_sub(game_base) as u32,
+                slot: viper_layout::Link::slot(u32_at(data, l + lo::MODS)?),
+                config: String::from_utf8_lossy(&cfg[..n]).into_owned(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(Info {
         section_rva: s.virtual_address,
-        mod_rva: u32_at(data, l + lo::PAYLOAD_RVA)?,
-        mod_size: u32_at(data, l + lo::PAYLOAD_SIZE)?,
-        game_timestamp: u32_at(data, l + lo::GAME_TIMESTAMP)?,
-        hook_resume: u64_at(data, l + lo::HOOK_RESUME)?.wrapping_sub(game_base) as u32,
-        config: String::from_utf8_lossy(&cfg[..n]).into_owned(),
+        mod_rva: mods[0].rva,
+        mod_size: mods[0].size,
+        game_timestamp: u32_at(data, first + lo::GAME_TIMESTAMP)?,
+        hook_resume: mods.last().unwrap().hook_resume,
+        config: mods[0].config.clone(),
+        mods,
         imports,
     })
 }
