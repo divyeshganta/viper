@@ -1,8 +1,92 @@
-# VIper
+<div align="center">
 
-An open-source modding framework for **GTA VI**, in Rust. Think of it as a ScriptHook-style SDK:
-you write a mod as a small Rust crate, register **actions bound to hotkeys**, and act on the game
-through typed, checked handles.
+# 🐍 VIper
+
+### The modding framework for GTA VI
+
+Trainers, script mods and tools, written in Rust: one `viper.exe`, double-click, play.
+
+[![Release](https://img.shields.io/github/v/release/blu3j4ne/viper?style=for-the-badge&color=8a2be2)](https://github.com/blu3j4ne/viper/releases)
+[![Downloads](https://img.shields.io/github/downloads/blu3j4ne/viper/total?style=for-the-badge&color=ff1493)](https://github.com/blu3j4ne/viper/releases)
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-00a2ed?style=for-the-badge&logo=windows)
+![Rust](https://img.shields.io/badge/Rust-SDK-dea584?style=for-the-badge&logo=rust)
+[![License](https://img.shields.io/badge/license-LGPL--2.1%2B-blue?style=for-the-badge)](LICENSE)
+
+**[Download](https://github.com/blu3j4ne/viper/releases)** · **[Write a mod](docs/writing-a-mod.md)** · **[How it works](docs/architecture.md)**
+
+</div>
+
+---
+
+## LEGAL NOTICE
+VIper contains no game code, data, executables or keys, and gives no instructions for obtaining
+them. You may use ONLY game files that you legally own and dumped YOURSELF, from your own console,
+on your own machine. Downloading, sharing or receiving game files, dumps or keys from anyone else
+is prohibited and may be illegal. If you cannot meet this condition, do not use VIper. Not
+affiliated with, endorsed by or sponsored by Rockstar Games or Take-Two Interactive;
+Grand Theft Auto and GTA are their trademarks. Provided "as is", without warranty of any kind.
+
+## How to Install
+1. Download the latest viper from the [releases page](https://github.com/blu3j4ne/viper/releases).
+2. Extract the zip.
+3. Put `viper.exe` in the game folder (or don't, and then viper will ask you where the game is).
+4. Run `viper.exe`.
+5. Enjoy!
+
+Next time, click `viper.exe` again too.
+
+## How to Add Mods
+Viper creates a `/mods` folder in the game folder. Any DLL you put there will be loaded as a viper mod.
+
+## Advanced Usage
+
+**Hotkeys** (the built-in trainer): F4 menu · F5 spawn vehicle · F6 give weapons · F7 clear wanted
+level · F8 never wanted · F9 invincible.
+
+**Settings:** put a `viper.toml` next to the game (example:
+[`mods/examples/trainer/viper.toml`](mods/examples/trainer/viper.toml)). Rebind any hotkey
+(`spawn_vehicle = "Ctrl+F5"`, or `"none"`), pick the vehicle to spawn, the weapons to give, and
+more. A mod's own settings go next to it as `mods\<name>.toml`.
+
+**Command line** (from a command prompt in the game folder):
+
+| Command | What it does |
+|---|---|
+| `viper` | Find the game, link in the mods, start it (same as double-clicking) |
+| `viper <game.exe>` | The same for that file (or drag the game's `.exe` onto `viper.exe`) |
+| `viper --no-mods` | Start your original copy, unmodified |
+| `viper ... -- <args>` | Pass arguments to the game |
+| `viper mods` | List the mods in the mods folder |
+| `viper store list` / `search <words>` / `info <id>` | Browse the VIper mod store |
+| `viper store install <id>` / `remove <id>` / `upgrade` | Manage mods from the store |
+| `viper update` | Install the newest VIper release by hand |
+
+**Updates:** when you start `viper.exe` it checks for a newer VIper and asks before installing it.
+Every update is signed and checked before anything is replaced; the version it replaced is kept as
+`viper.previous.exe`. Turn the check off with `update = false` under `[viper]` in `viper.toml`.
+
+**What it does to your files:** your original executable is never changed. VIper writes a modded
+copy next to it (`<game>_viper.exe`) and remakes it by itself whenever your mods change; it can't
+be opened directly, always start with `viper.exe`.
+
+## Troubleshoot Installation
+
+| Problem | Fix |
+|---|---|
+| Windows says "Windows protected your PC" | `viper.exe` is new and unsigned: click **More info**, then **Run anyway**. |
+| "unsupported game build" | VIper supports `game_scarlett_master.exe` **1.0.2.1** only; it checks the file's contents, not its name. |
+| It can't find the game | Put `viper.exe` in the game folder, or pick the game's `.exe` in the window it opens. |
+| "does not support AVX2" | Your CPU is too old: the game needs AVX2. |
+| GPU errors, "device removed", black world | The game needs a Direct3D 12 GPU with shader model 6.6 and mesh shaders, and about 10 GB of VRAM. |
+| Error 1455, out of memory | The game needs about 33 GB of RAM plus paging file: close other programs or enlarge the paging file. |
+| "the title's own DLLs are missing" | Copy every file of your dump next to the game's `.exe`. |
+| A mod misbehaves | Start with `viper --no-mods` to check the game itself, then remove mods from `mods\` one by one. |
+| Something else | Read the `viper.exe` window, `viper.log` next to the game and `%LOCALAPPDATA%\victory\data\<title>\crashes.log`. |
+
+## How to Develop Mods
+
+A mod is a small Rust crate built as a DLL. Register **actions bound to hotkeys** and act on the
+game through typed, checked handles:
 
 ```rust
 use viper::{vehicle, weapon, Key};
@@ -18,90 +102,39 @@ viper::register!(|m: &mut viper::Mod| {
 });
 ```
 
-Supported build: the Xbox Series executable `game_scarlett_master.exe` **1.0.2.1**, run on PC
-through a compatibility layer. `viper-patch` refuses every other build.
-
-## Status
-
-This is the first version. Nothing has been run in the game yet: every address is checked
-against the supported executable, but behaviour in the game still has to be confirmed.
-
-| Area | Status |
-|---|---|
-| Patcher: build check, linking a mod into the executable, `--info` | Done; tested on synthetic images, and patches the supported build |
-| Runtime: heap, locks, threads, clock, files, `viper.log`, `viper.toml` | Done |
-| SDK: actions, hotkeys rebindable from the config, typed handles, errors | Done |
-| Where actions run | **VIper hooks the game's cheat-input handler to run trainer actions** |
-| Hotkeys | Read from the game's own keyboard table |
-| Spawn a vehicle, seat the player, give weapons with ammo, player position/heading | Implemented on the game's own code paths |
-| Models that aren't loaded | Spawned through the game's own vehicle cheat (it loads the model; counts as a cheat used) |
-| Wanted level: get, set, clear, maximum, "never wanted", ignored by police | Implemented on the game's own functions |
-
-To confirm in the game (see `docs/architecture.md`): which thread runs the cheat-input handler
-(VIper only runs actions on the first thread it sees there, and logs every other one), and that the
-platform running the game delivers keyboard input to it (otherwise no hotkey fires).
-
-## Bring your own copy
-
-VIper contains **no game code or data** and downloads none. It does not include, and will not
-include, game executables, encryption keys, or instructions for extracting or decrypting game
-files. You patch **your own, legally obtained copy** of the executable on your own machine; the
-patcher only checks short byte signatures to make sure it is looking at the supported build, and it
-never modifies the input file.
-
-VIper is an independent project. It is not affiliated with, endorsed by or sponsored by Rockstar
-Games or Take-Two Interactive. Grand Theft Auto and GTA are their trademarks.
-
-## Build
-
-Needs a Rust toolchain (stable). Works on macOS, Linux or Windows; no MSVC or Windows SDK is
-needed, since mods link with `rust-lld` against no system libraries.
+Build it and drop the DLL into the game's `mods` folder:
 
 ```sh
-./build.sh              # → dist/viper_trainer.dll (the example mod) and dist/viper-patch
-cargo test              # host-side tests: layout checks, config, hotkeys, hashing, the patcher
+cd mods/examples/trainer && cargo build --release
+# → target/x86_64-pc-windows-msvc/release/viper_trainer.dll
 ```
 
-`build.sh` adds the `x86_64-pc-windows-msvc` target with `rustup` if needed, cross-builds the
-example mod, then builds `viper-patch` with that mod built in as its default.
+Any OS works (macOS, Linux, Windows) with a stable Rust toolchain; no MSVC or Windows SDK is needed,
+since mods link with `rust-lld` against no system libraries. Start from the examples in
+`mods/examples/` (`trainer`, `waypoint`) and read **[Writing a mod](docs/writing-a-mod.md)**.
 
-## Use
-
-On Windows, download `viper-<version>-windows.zip` from the releases page and put `viper.exe` in the
-game folder. Double-clicking it finds the supported build by its contents (or asks you to pick the
-`.exe`), writes `<game>_viper.exe` next to it with the trainer and its hotkeys, and runs it with
-[VIctory](https://github.com/Marvisak/VIctory), which is built into `viper.exe`
-(`crates/viper-play`; GPL-3.0-or-later as a whole). Details: `docs/install-windows.txt` (the
-README.txt in the zip). Releases are built by `.github/workflows/release.yml`.
-
-From a terminal:
+## Contributing
 
 ```sh
-dist/viper-patch --info game_scarlett_master.exe          # is this the supported build?
-dist/viper-patch                                          # find the game, patch it
-dist/viper-patch game_scarlett_master.exe -o game_modded.exe \
-    [--mod path/to/your_mod.dll] [--config viper.toml] [--set keys.spawn_vehicle=Ctrl+F5]
-dist/viper-patch --info game_modded.exe                   # what a patched executable carries
+./build.sh       # the example mods and viper-patch, into dist/
+cargo test       # layout checks, config, hotkeys, hashing, the patcher, updates
 ```
-
-Run the patched executable with whatever runs the original. Settings embedded by the patcher can be
-overridden by a `viper.toml` next to the game (see `mods/examples/trainer/viper.toml`). VIper logs to
-`viper.log` there and to the debugger output.
-
-## Layout
 
 | Path | What |
 |---|---|
-| `crates/viper` | The mod SDK: `register!`, `Mod`, `Game`, `Player`, `Ped`, `Vehicle`, `Model`, `Weapon`, `Error` |
-| `crates/viper-rt` | The `no_std` runtime inside the game: OS access through the game's imports, logging, config, hotkeys, raw engine calls |
-| `crates/viper-layout` | The supported build: addresses, signatures, struct offsets, and the link-block ABI |
-| `crates/viper-patch` | The patcher (library + CLI) |
-| `mods/examples/trainer` | Example mod: spawn a vehicle, give weapons, clear the wanted level, never wanted |
-| `docs/` | [Architecture](docs/architecture.md), [writing a mod](docs/writing-a-mod.md) |
+| `crates/viper` | The mod SDK: `register!`, `Mod`, `Game`, `Player`, `Vehicle`, `Weapon`, the menu |
+| `crates/viper-rt` | The `no_std` runtime inside the game: OS access, logging, config, hotkeys, engine calls |
+| `crates/viper-layout` | The supported build: addresses, signatures, offsets, the link-block ABI |
+| `crates/viper-patch` | The patcher (library + CLI), mods folder, store and updater |
+| `crates/viper-play` | `viper.exe`: the patcher with [VIctory](https://github.com/Marvisak/VIctory) built in |
+| `crates/viper-release` | Release tooling: update manifests, store index, signing |
+| `mods/examples/` | Example mods |
+| `docs/` | [Architecture](docs/architecture.md), [writing a mod](docs/writing-a-mod.md), [releasing](docs/releasing.md) |
 
-## License
+Every game address VIper uses is checked against the supported executable by short byte
+signatures; a mismatch is a refusal, never a guess. Pull requests should keep that rule, come with
+tests, and add an example when they add a feature.
 
-Licensed under the [GNU Lesser General Public License, version 2.1](LICENSE) or (at your option)
-any later version (`LGPL-2.1-or-later`). Contributions are accepted under the same terms.
-
-The menu font is DejaVu Sans; its license is in `crates/viper/menu/DejaVu-LICENSE`.
+**License:** VIper is [LGPL-2.1-or-later](LICENSE); contributions are accepted under the same
+terms. `viper.exe` links VIctory (GPL-3.0-or-later), so that program as a whole is
+GPL-3.0-or-later. The menu font is DejaVu Sans (`crates/viper/menu/DejaVu-LICENSE`).

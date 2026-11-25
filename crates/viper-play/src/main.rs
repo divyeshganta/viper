@@ -32,11 +32,33 @@ USAGE:
   viper <game.exe>              the same, for this file (or drop the file onto viper.exe)
   viper --no-mods               run your original copy, unmodified
   viper ... -- <arguments>      pass arguments to the game
-
+  viper --license               licenses, and where the source code is
 
 viper.exe is VIper (LGPL-2.1-or-later) linked with VIctory (GPL-3.0-or-later); as a whole it is
 GPL-3.0-or-later. Settings: viper.toml next to the game. Logs: viper.log next to the game.
 ";
+
+/// The VIctory commit built in (the rev in Cargo.toml).
+const VICTORY_REV: &str = "13f91caee25f2fdf2c062be5f7a27f058e51cbca";
+
+/// `viper --license`: what the GPL asks to go with the program, since it ships as viper.exe alone.
+fn license() -> String {
+    format!(
+        "viper.exe {version}: VIper (LGPL-2.1-or-later) linked with VIctory (GPL-3.0-or-later); as a whole\n\
+         it is licensed under the GNU General Public License, version 3 or (at your option) any later\n\
+         version, without any warranty. Complete source code:\n\
+         \x20 VIper:   https://github.com/blu3j4ne/viper/tree/v{version}\n\
+         \x20 VIctory: https://github.com/Marvisak/VIctory/tree/{VICTORY_REV} (unmodified)\n\
+         The menu font is DejaVu Sans (license below).\n\n\
+         ==== GNU General Public License, version 3 ====\n\n{gpl}\n\
+         ==== VIper: GNU Lesser General Public License, version 2.1 ====\n\n{lgpl}\n\
+         ==== DejaVu fonts ====\n\n{dejavu}",
+        version = env!("CARGO_PKG_VERSION"),
+        gpl = include_str!("../LICENSE-GPL-3.0"),
+        lgpl = include_str!("../../../LICENSE"),
+        dejavu = include_str!("../../viper/menu/DejaVu-LICENSE"),
+    )
+}
 
 /// Set by VIctory when the game restarts itself through this program.
 const RELAUNCH_ENV: &str = "VICTORY_RELAUNCHED_FROM";
@@ -86,6 +108,10 @@ fn run(args: &[OsString]) -> Result<i32, String> {
     for a in ours {
         match a.to_str() {
             Some("--no-mods") => no_mods = true,
+            Some("--license") => {
+                print!("{}", license());
+                return Ok(0);
+            }
             Some("-h" | "--help") => {
                 print!("{HELP}\n{}", viper_patch::cli::HELP);
                 return Ok(0);
