@@ -818,18 +818,18 @@ dependencies = [
 
 [[package]]
 name = "viper"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "viper-rt",
 ]
 
 [[package]]
 name = "viper-layout"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "viper-patch"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ed25519-dalek",
  "semver",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "viper-play"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "victory-core",
@@ -855,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "viper-release"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ed25519-dalek",
  "getrandom",
@@ -868,7 +868,7 @@ dependencies = [
 
 [[package]]
 name = "viper-rt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libm",
  "viper-layout",
