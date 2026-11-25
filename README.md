@@ -18,6 +18,10 @@ Trainers, script mods and tools, written in Rust: one `viper.exe`, double-click,
 
 ---
 
+## What is Viper?
+Viper patches your game's .exe to let you add mods, and gives you a few basic mods to start with. The installer also includes an XBOX emulator (based on VIctory), so all you need is your game dump and viper to start playing.
+Viper also lets YOU develop mods - just give it to your claude code and start having some fun.
+
 ## LEGAL NOTICE
 VIper contains no game code, data, executables or keys, and gives no instructions for obtaining
 them. You may use ONLY game files that you legally own and dumped YOURSELF, from your own console,
@@ -30,10 +34,14 @@ Grand Theft Auto and GTA are their trademarks. Provided "as is", without warrant
 1. Download the latest viper from the [releases page](https://github.com/blu3j4ne/viper/releases).
 2. Extract the zip.
 3. Put `viper.exe` in the game folder (or don't, and then viper will ask you where the game is).
-4. Run `viper.exe`.
+4. Run `viper.exe` (it makes a modded copy of your game's .exe; the original is never changed).
 5. Enjoy!
 
 Next time, click `viper.exe` again too.
+
+## Default Mods
+1. `viper_trainer`: Spawning vehicles, invincibility, weapons, etc.
+2. `viper_filmmaker`: Create your own cutscenes in the game's own format.
 
 ## How to Add Mods
 Viper creates a `/mods` folder in the game folder. Any DLL you put there will be loaded as a viper mod.
