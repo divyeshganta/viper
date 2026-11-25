@@ -298,6 +298,12 @@ impl Runtime {
             return;
         }
         let game = Game::new(&self.state, now);
+        if mr.failed {
+            // The menu can't be drawn: don't let an invisible menu take the keyboard.
+            crate::log!("menu: not opened, it can't be shown (see the earlier `menu:` line)");
+            let _ = game.notify("VIper: the menu can't be shown in this game build");
+            return;
+        }
         match mr.handler.open(&game) {
             Ok(page) => {
                 mr.menu.open(page);
@@ -388,11 +394,27 @@ impl MenuRuntime {
                 Err(e) => {
                     crate::log!("menu: can't be shown: {e}");
                     self.failed = true;
+                    // An invisible menu would still take the keyboard: close it.
+                    self.menu.close();
                     return;
                 }
             }
         }
-        let Some(movie) = &self.movie else { return };
+        let Some(movie) = &mut self.movie else { return };
+        if view.is_some() && !movie.on_screen() {
+            if !movie.ready() {
+                return; // the game runs the movie's first frame first: try again next call
+            }
+            match movie.show() {
+                Ok(()) => crate::log!("menu: on screen"),
+                Err(e) => {
+                    crate::log!("menu: can't be shown: {e}");
+                    self.failed = true;
+                    self.menu.close();
+                    return;
+                }
+            }
+        }
         let done = match &view {
             Some(v) => {
                 let counter = alloc::format!("{}/{}", v.position, v.count);

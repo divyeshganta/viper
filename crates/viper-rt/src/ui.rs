@@ -10,13 +10,57 @@ use alloc::ffi::CString;
 use alloc::vec::Vec;
 use core::ffi::c_char;
 
-use viper_layout::game::{self as g, movie_view as mv, scaleform_store as ss, ui_scene};
+use viper_layout::game::{self as g, movie_component as mc, movie_view as mv, scaleform_store as ss, ui_scene};
 
 use crate::engine::rd;
 use crate::link::game_addr;
 
 /// The scene id VIper's movie uses ("VIPR").
 const SCENE_ID: u32 = 0x5649_5052;
+
+/// The size the game's own movie views are asked for (its UI resolution): the first view with a
+/// non-zero size among the manager's scenes.
+///
+/// # Safety
+/// Call only on VIper's home thread inside the hook; `mgr` is the game's UI scene manager.
+unsafe fn ui_extent(mgr: usize) -> Option<(f32, f32)> {
+    let count = rd::<u32>(mgr + ui_scene::MGR_SCENE_COUNT).min(256) as usize;
+    let array = rd::<usize>(mgr + ui_scene::MGR_SCENES);
+    if array == 0 {
+        return None;
+    }
+    (0..count).find_map(|i| {
+        let scene = rd::<usize>(array + i * 8);
+        let view = if scene == 0 { 0 } else { rd::<usize>(scene + ui_scene::VIEW) };
+        if view == 0 {
+            return None;
+        }
+        let (w, h) = (rd::<f32>(view + mv::EXTENT), rd::<f32>(view + mv::EXTENT + 4));
+        // Finite and plausible, so a stray value can't make a huge or negative viewport.
+        let ok = |v: f32| v.is_finite() && (1.0..=16384.0).contains(&v);
+        (ok(w) && ok(h)).then_some((w, h))
+    })
+}
+
+/// The view request for movie `hash` at `width` x `height`, filled as the game fills its own.
+/// A view request. 16-byte aligned: the game's view constructor reads it with aligned vector loads
+/// (`vmovaps`), which fault on an unaligned address.
+#[repr(C, align(16))]
+struct ViewParams([u8; mv::PARAMS_SIZE]);
+
+fn view_params(hash: u32, width: f32, height: f32) -> ViewParams {
+    let mut params = ViewParams([0u8; mv::PARAMS_SIZE]);
+    let mut put = |at: usize, v: [u8; 4]| params.0[at..at + 4].copy_from_slice(&v);
+    put(mv::PARAMS_EXTENT, width.to_le_bytes());
+    put(mv::PARAMS_EXTENT + 4, height.to_le_bytes());
+    put(mv::PARAMS_SCALED_EXTENT, width.to_le_bytes());
+    put(mv::PARAMS_SCALED_EXTENT + 4, height.to_le_bytes());
+    put(mv::PARAMS_HASH, hash.to_le_bytes());
+    put(mv::PARAMS_FLAGS_AT, (mv::PARAMS_FLAGS | mv::PARAMS_FLAG_SIZED).to_le_bytes());
+    put(44, 1u32.to_le_bytes());
+    put(48, 1u32.to_le_bytes());
+    params
+}
 
 /// A movie on screen.
 pub struct Movie {
@@ -25,7 +69,10 @@ pub struct Movie {
     /// The 12-byte movie reference the view points at; must outlive the view.
     _reference: Box<[u32; 3]>,
     view: usize,
-    scene: usize,
+    /// The game's UI scene manager (its lock serializes our ActionScript calls with the game's).
+    mgr: usize,
+    /// The movie component that puts the view on screen, once registered (see [`Movie::show`]).
+    component: usize,
 }
 
 // The movie is only touched on the home thread; the runtime keeps it in its own state.
@@ -112,24 +159,19 @@ impl Movie {
         }
         *((entry + ss::ENTRY_MOVIE_DEF) as *mut usize) = def;
 
-        // 3. A reference that reads as loaded, and a view of it.
+        // 3. A reference that reads as loaded, and a view of it, as big as the game's own views
+        //    (a view asked for at size 0 is advanced every frame but covers no pixels).
+        let (width, height) = ui_extent(mgr).ok_or("the game has no movie view to take the UI size from yet")?;
         let request = ss::REQUEST_LOADED | (rd::<u32>(store + ss::MODULE_BASE) + (slot & ss::SLOT_INDEX_MASK));
         let reference = Box::new([hash, request, mv::PARAMS_FLAGS]);
-        let mut params = [0u8; mv::PARAMS_SIZE];
-        let put = |p: &mut [u8], at: usize, v: [u8; 4]| p[at..at + 4].copy_from_slice(&v);
-        put(&mut params, 24, 1.0f32.to_le_bytes());
-        put(&mut params, 28, 1.0f32.to_le_bytes());
-        put(&mut params, 32, hash.to_le_bytes());
-        put(&mut params, 36, mv::PARAMS_FLAGS.to_le_bytes());
-        put(&mut params, 44, 1u32.to_le_bytes());
-        put(&mut params, 48, 1u32.to_le_bytes());
+        let params = view_params(hash, width, height);
         let alloc = call!(g::GAME_ALLOC, fn(usize) -> usize);
         let view = alloc(mv::SIZE);
         if view == 0 {
             return Err("out of memory");
         }
         let pair: [usize; 2] = [&*reference as *const [u32; 3] as usize, 0];
-        call!(g::SF_MOVIE_VIEW_CTOR, fn(usize, *const [usize; 2], *const u8) -> usize)(view, &pair, params.as_ptr());
+        call!(g::SF_MOVIE_VIEW_CTOR, fn(usize, *const [usize; 2], *const ViewParams) -> usize)(view, &pair, &params);
 
         // 4. A scene the game draws every frame, showing the view.
         let scene = alloc(ui_scene::SIZE);
@@ -143,18 +185,54 @@ impl Movie {
             &id,
             ui_scene::KIND_LAYERED,
         );
-        *((scene + ui_scene::LAYER) as *mut u32) = 0;
+        *((scene + ui_scene::LAYER) as *mut u32) = ui_scene::LAYER_OVERLAY;
+        // The view goes on the scene before the scene is added: on a scene nobody holds yet this
+        // only stores it, so the scene's own lock and the view's stay in step.
+        call!(g::UI_SCENE_SET_VIEW, fn(usize, usize))(scene, view);
         if !call!(g::UI_SCENE_ADD, fn(usize, usize) -> bool)(mgr, scene) {
             return Err("the game refused the scene");
         }
-        let m = Movie {
+        Ok(Movie {
             _bytes: bytes,
             _reference: reference,
             view,
-            scene,
-        };
-        m.locked(|| call!(g::UI_SCENE_SET_VIEW, fn(usize, usize))(scene, view));
-        Ok(m)
+            mgr,
+            component: 0,
+        })
+    }
+
+    /// Puts the movie on screen: the scene only advances and captures the view; the game draws the
+    /// movie components in its draw list, so this adds one for our view, on top of the game's
+    /// menus. Needs [`Movie::ready`] (until then the view has no movie to draw). Idempotent.
+    pub fn show(&mut self) -> Result<(), &'static str> {
+        if self.component != 0 {
+            return Ok(());
+        }
+        if !self.ready() {
+            return Err("the movie isn't ready yet");
+        }
+        // SAFETY: on the home thread inside the hook; the component is ours, built and filled as
+        // the game fills its own before registering it.
+        unsafe {
+            let comp = call!(g::GAME_ALLOC, fn(usize) -> usize)(mc::SIZE);
+            if comp == 0 {
+                return Err("out of memory");
+            }
+            call!(g::MOVIE_COMPONENT_CTOR, fn(usize) -> usize)(comp);
+            *((comp + mc::VIEW) as *mut usize) = self.view;
+            *((comp + mc::CTRL) as *mut usize) = 0;
+            *((comp + mc::MODE) as *mut u32) = mc::MODE_VALUE;
+            core::ptr::write_bytes((comp + mc::FLAGS) as *mut u8, 0, 3);
+            *((comp + mc::ORDER) as *mut i32) = mc::ORDER_ON_TOP;
+            call!(g::MOVIE_DRAW_REGISTER, fn(usize, u8))(comp, 0);
+            self.component = comp;
+        }
+        Ok(())
+    }
+
+    /// Whether the movie is in the game's draw list.
+    pub fn on_screen(&self) -> bool {
+        self.component != 0
     }
 
     /// Whether the movie has run its first frame (ActionScript can be called).
@@ -205,16 +283,44 @@ impl Movie {
         }
     }
 
-    /// Runs `f` holding the scene's lock (the game holds it while it advances and draws the scene).
+    /// Runs `f` holding the UI scene manager's lock, which the game holds while it queues its
+    /// scenes. (The scene's own "lock" is a single compare-and-swap that doesn't exclude anyone, and
+    /// taking it from here unbalanced the view's lock counts.)
     fn locked<R>(&self, f: impl FnOnce() -> R) -> R {
         unsafe {
-            let vt = rd::<usize>(self.scene);
-            let lock: extern "C" fn(usize) = core::mem::transmute(rd::<usize>(vt + ui_scene::VT_LOCK));
-            let unlock: extern "C" fn(usize) = core::mem::transmute(rd::<usize>(vt + ui_scene::VT_UNLOCK));
-            lock(self.scene);
+            let lock = self.mgr + ui_scene::MGR_LOCK;
+            call!(g::LOCK_ENTER, fn(usize))(lock);
             let r = f();
-            unlock(self.scene);
+            call!(g::LOCK_LEAVE, fn(usize))(lock);
             r
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32_at(p: &[u8], at: usize) -> f32 {
+        f32::from_le_bytes(p[at..at + 4].try_into().unwrap())
+    }
+    fn u32_at(p: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(p[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn view_params_ask_for_the_game_ui_size() {
+        let v = view_params(0xdead_beef, 3840.0, 2160.0);
+        assert_eq!(&v as *const ViewParams as usize % 16, 0, "aligned for the game's vector loads");
+        let p: &[u8] = &v.0;
+        assert_eq!((f32_at(p, mv::PARAMS_EXTENT), f32_at(p, mv::PARAMS_EXTENT + 4)), (3840.0, 2160.0));
+        assert_eq!(
+            (f32_at(p, mv::PARAMS_SCALED_EXTENT), f32_at(p, mv::PARAMS_SCALED_EXTENT + 4)),
+            (3840.0, 2160.0)
+        );
+        assert_eq!(u32_at(p, mv::PARAMS_HASH), 0xdead_beef);
+        assert_eq!(u32_at(p, mv::PARAMS_FLAGS_AT), mv::PARAMS_FLAGS | mv::PARAMS_FLAG_SIZED);
+        assert_eq!((u32_at(p, 40), u32_at(p, 44), u32_at(p, 48)), (0, 1, 1));
+        assert!(p[mv::PARAMS_POS..mv::PARAMS_EXTENT].iter().all(|&b| b == 0), "drawn at the origin");
     }
 }

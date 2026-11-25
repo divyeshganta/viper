@@ -155,9 +155,20 @@ pub mod movie_view {
     pub const ROOT: usize = 24;
     /// The root's vtable slot of `bool Invoke(root, const char* path, Value* result, const Value* args, u32 n)`.
     pub const VT_INVOKE: usize = 456;
-    /// View request: float pos[4], size[2], scale[2], u32 hash, flags, 0, 1, 1.
+    /// View request: float pos[4], size[2], scaled size[2], u32 hash, flags, 0, 1, 1. The game
+    /// fills both sizes with its UI resolution and sets [`PARAMS_FLAG_SIZED`] when it is not zero
+    /// (`0x530e0b7`); a view asked for at size 0 is advanced but covers no pixels.
     pub const PARAMS_SIZE: usize = 52;
+    pub const PARAMS_POS: usize = 0;
+    pub const PARAMS_EXTENT: usize = 16;
+    pub const PARAMS_SCALED_EXTENT: usize = 24;
+    pub const PARAMS_HASH: usize = 32;
+    pub const PARAMS_FLAGS_AT: usize = 36;
     pub const PARAMS_FLAGS: u32 = 6;
+    pub const PARAMS_FLAG_SIZED: u32 = 0x80;
+    /// `f32 [2]`: the size a view was asked for (the request's `size`). Every view the game
+    /// makes holds its UI resolution here (3840 x 2160 on the Series X path).
+    pub const EXTENT: usize = 0xa0;
     /// GFx value: two all-ones qwords, object interface (0), u32 type, data.
     pub const VALUE_SIZE: usize = 48;
     pub const VALUE_NULL: u32 = 1;
@@ -182,14 +193,62 @@ site!(
     /// the UI scene manager.
     UI_SCENE_DESTROY, 0x0404_2C90, [0x56 0x48 0x83 0xec 0x30 0x48 0x8b 0x35 0x04 0x7f 0x95 0x05 0x48 0x85 0xf6 0x75 0x06]);
 pub const UI_SCENE_MGR: u32 = 0x0999_ABA0;
+site!(
+    /// `SfMovieComponent* SfMovieComponent_ctor(comp)`: a 208-byte movie component, the thing the
+    /// game actually draws. A UI scene only advances and captures its view; each frame the game
+    /// draws, in order, the components registered with [`MOVIE_DRAW_REGISTER`].
+    MOVIE_COMPONENT_CTOR, 0x019C_36E0, [0x56 0x57 0x48 0x83 0xec 0x28 0x48 0x89 0xce 0xe8 0xe2 0x00 0x00 0x00 0x48 0x8d 0x05 0xab 0x18 0x7f 0x04 0x48 0x8d 0x0d]);
+site!(
+    /// `void SfMovieDraw_Register(comp, u8 0)`: adds a movie component to the draw list (takes the
+    /// list's lock itself).
+    MOVIE_DRAW_REGISTER, 0x0102_D7C0, [0x41 0x56 0x56 0x57 0x53 0x48 0x83 0xec 0x38 0x48 0x89 0xce 0x48 0x8d 0x0d 0xb5 0x9e 0x4c 0x06 0x89 0xd3 0xe8 0x66 0x73]);
+site!(
+    /// `void SfMovieDraw_Unregister(comp)`.
+    MOVIE_DRAW_UNREGISTER, 0x0102_D8E0, [0x56 0x57 0x48 0x83 0xec 0x28 0x48 0x89 0xce 0x48 0x8d 0x0d 0x98 0x9d 0x4c 0x06 0xe8 0x4b 0x72 0xfd 0xfe 0x8b 0x3d 0xb1]);
+pub mod movie_component {
+    pub const SIZE: usize = 208;
+    /// `i32` draw order: the list is drawn in ascending order; the game's menus stay below about
+    /// 1 000 012. The sort subtracts orders, so keep it well below 2^31.
+    pub const ORDER: usize = 88;
+    pub const ORDER_ON_TOP: i32 = 0x4000_0000;
+    /// The movie view it draws, and its controller (none).
+    pub const VIEW: usize = 120;
+    pub const CTRL: usize = 128;
+    /// `u32` mode (2, as the game's), then three flag bytes that stay 0 (+207 set would draw a
+    /// different capture).
+    pub const MODE: usize = 200;
+    pub const MODE_VALUE: u32 = 2;
+    pub const FLAGS: usize = 205;
+}
+site!(
+    /// `void Lock_Enter(lock)`: a recursive lock; the UI scene manager's is at `mgr + MGR_LOCK`,
+    /// held by the game while it queues scenes.
+    LOCK_ENTER, 0x0000_4B40, [0x41 0x57 0x41 0x56 0x56 0x57 0x55 0x53 0x48 0x83 0xec 0x28 0x8b 0x69 0x1c 0x48 0x8b 0x19 0x65 0x48 0x8b 0x04 0x25 0x58]);
+site!(
+    /// `void Lock_Leave(lock)`.
+    LOCK_LEAVE, 0x04D9_DAB0, [0x48 0x8b 0x01 0xff 0x49 0x10 0x75 0x2a 0x49 0xb8 0x00 0x00 0x00 0x00 0xff 0xff 0xff 0xff 0x44 0x8d 0x48 0xff 0x48 0x89]);
 pub mod ui_scene {
     pub const SIZE: usize = 4944;
     /// In the manager: the context `UIScene_ctor` takes, and the "no such scene" sentinel offset.
     pub const MGR_CTX: usize = 5112;
     pub const MGR_NONE: usize = 168;
-    /// `u32` draw layer; layer 0 is advanced and drawn every frame.
+    /// The manager's lock (see [`super::LOCK_ENTER`]).
+    pub const MGR_LOCK: usize = 0x1420;
+    /// In the manager: `u32` scene count and the scene pointer array (in draw order), and how many
+    /// of them, at the front, are kind 1.
+    pub const MGR_SCENE_COUNT: usize = 0x1c;
+    pub const MGR_SCENES: usize = 0x20;
+    pub const MGR_KIND1_COUNT: usize = 0x1414;
+    /// `u32` layer. A UI pass ticks only the scenes whose layer is its own: kind-2 scenes are
+    /// ticked by the passes of layers 0, 8, 9 and 10 (`0x56a8970`), kind-1 scenes by passes whose
+    /// layer is data.
     pub const LAYER: usize = 4900;
+    /// The movie view `UIScene_SetMovieView` stores.
+    pub const VIEW: usize = 0x1328;
     pub const KIND_LAYERED: u8 = 2;
+    /// The layer the game's own kind-2 overlays use last in its pass order (0, 9, 8, 10); no
+    /// kind-2 scene of the game is on layer 0.
+    pub const LAYER_OVERLAY: u32 = 10;
     /// Scene vtable slots of its recursive lock.
     pub const VT_LOCK: usize = 8;
     pub const VT_UNLOCK: usize = 16;
@@ -930,6 +989,11 @@ pub const SUPPORTED: Build = Build {
         UI_SCENE_FIND,
         UI_SCENE_SET_VIEW,
         UI_SCENE_DESTROY,
+        MOVIE_COMPONENT_CTOR,
+        MOVIE_DRAW_REGISTER,
+        MOVIE_DRAW_UNREGISTER,
+        LOCK_ENTER,
+        LOCK_LEAVE,
     ],
     vtable_slots: &[
         VtableSlot {
