@@ -9,7 +9,7 @@
 set -eu
 cd "$(dirname "$0")"
 rustup target add x86_64-pc-windows-msvc >/dev/null 2>&1 || true
-root=$(pwd)
+root=$(pwd -P)  # resolved, as the compiler records it (/tmp is a symlink on macOS)
 
 # Keep this machine's absolute paths (panic locations, debug info) out of the binaries: rewrite
 # them to short relative prefixes. When several match, rustc applies the last one.
