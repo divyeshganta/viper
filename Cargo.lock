@@ -251,6 +251,7 @@ checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -783,7 +784,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "victory-core"
 version = "0.1.0"
-source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
+source = "git+https://github.com/viper-community/cool_fox?rev=315e0b3c6a7eb947ec5c47336ba19c0068284c81#315e0b3c6a7eb947ec5c47336ba19c0068284c81"
 dependencies = [
  "anyhow",
  "serde",
@@ -795,12 +796,12 @@ dependencies = [
 [[package]]
 name = "victory-formats"
 version = "0.1.0"
-source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
+source = "git+https://github.com/viper-community/cool_fox?rev=315e0b3c6a7eb947ec5c47336ba19c0068284c81#315e0b3c6a7eb947ec5c47336ba19c0068284c81"
 
 [[package]]
 name = "victory-game"
 version = "0.1.0"
-source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
+source = "git+https://github.com/viper-community/cool_fox?rev=315e0b3c6a7eb947ec5c47336ba19c0068284c81#315e0b3c6a7eb947ec5c47336ba19c0068284c81"
 dependencies = [
  "memchr",
  "zlib-rs",
@@ -809,12 +810,11 @@ dependencies = [
 [[package]]
 name = "victory-gpu"
 version = "0.1.0"
-source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
+source = "git+https://github.com/viper-community/cool_fox?rev=315e0b3c6a7eb947ec5c47336ba19c0068284c81#315e0b3c6a7eb947ec5c47336ba19c0068284c81"
 dependencies = [
  "anyhow",
  "blake3",
  "tracing",
- "victory-core",
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
@@ -826,7 +826,7 @@ dependencies = [
 [[package]]
 name = "victory-hle"
 version = "0.1.0"
-source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
+source = "git+https://github.com/viper-community/cool_fox?rev=315e0b3c6a7eb947ec5c47336ba19c0068284c81#315e0b3c6a7eb947ec5c47336ba19c0068284c81"
 dependencies = [
  "opus-pure",
  "tracing",
@@ -841,7 +841,7 @@ dependencies = [
 [[package]]
 name = "victory-loader"
 version = "0.1.0"
-source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
+source = "git+https://github.com/viper-community/cool_fox?rev=315e0b3c6a7eb947ec5c47336ba19c0068284c81#315e0b3c6a7eb947ec5c47336ba19c0068284c81"
 dependencies = [
  "anyhow",
  "blake3",
@@ -855,7 +855,7 @@ dependencies = [
 [[package]]
 name = "victory-pe"
 version = "0.1.0"
-source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
+source = "git+https://github.com/viper-community/cool_fox?rev=315e0b3c6a7eb947ec5c47336ba19c0068284c81#315e0b3c6a7eb947ec5c47336ba19c0068284c81"
 dependencies = [
  "object",
  "thiserror",
@@ -864,7 +864,7 @@ dependencies = [
 [[package]]
 name = "victory-pipeline"
 version = "0.1.0"
-source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
+source = "git+https://github.com/viper-community/cool_fox?rev=315e0b3c6a7eb947ec5c47336ba19c0068284c81#315e0b3c6a7eb947ec5c47336ba19c0068284c81"
 dependencies = [
  "anyhow",
  "blake3",
@@ -875,7 +875,7 @@ dependencies = [
 [[package]]
 name = "victory-shader"
 version = "0.1.0"
-source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
+source = "git+https://github.com/viper-community/cool_fox?rev=315e0b3c6a7eb947ec5c47336ba19c0068284c81#315e0b3c6a7eb947ec5c47336ba19c0068284c81"
 dependencies = [
  "thiserror",
  "windows",
@@ -885,18 +885,18 @@ dependencies = [
 
 [[package]]
 name = "viper"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "viper-rt",
 ]
 
 [[package]]
 name = "viper-layout"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "viper-patch"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ed25519-dalek",
  "getrandom",
@@ -911,14 +911,14 @@ dependencies = [
 
 [[package]]
 name = "viper-play"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "blake3",
+ "flate2",
  "memchr",
  "victory-core",
  "victory-game",
- "victory-gpu",
  "victory-hle",
  "victory-loader",
  "victory-shader",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "viper-release"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ed25519-dalek",
  "getrandom",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "viper-rt"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "libm",
  "viper-layout",

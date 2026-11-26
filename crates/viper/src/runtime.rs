@@ -21,7 +21,9 @@ use viper_rt::ui;
 use viper_rt::layout::Link;
 use viper_rt::{link, log, sys};
 
+use crate::events::{Args, ExportError, ExportInfo, Export, GameEvent, ModEvent};
 use crate::game::State;
+use viper_rt::bus;
 use crate::menu::{Event, Input, Menu, MenuHandler, Row, RowKind, View};
 use crate::{Error, Game, Mod};
 
@@ -115,13 +117,18 @@ impl ThreadGate {
 
 struct Runtime {
     m: Mod,
+    handlers: crate::events::Handlers,
+    watcher: crate::events::Watcher,
     hotkeys: Hotkeys,
     settings: Settings,
     gate: ThreadGate,
     state: RefCell<State>,
     /// Actions waiting for a model: `(action index, first attempt ms)`.
     retries: Vec<(usize, u64)>,
+    /// The mod's start hooks, until the player is first in the game.
+    on_start: Vec<crate::registry::StartFn>,
     menu: Option<MenuRuntime>,
+    images: ImageRuntime,
 }
 
 enum Phase {
@@ -138,10 +145,139 @@ unsafe impl Sync for MainThread {}
 static PHASE: MainThread = MainThread(UnsafeCell::new(Phase::Uninit));
 static BUSY: AtomicBool = AtomicBool::new(false);
 
+/// The mod's exports. Reached only with `BUSY` held: from the mod's own calls (inside `dispatch`)
+/// or from another mod's call ([`bus_call`] takes `BUSY`). An export runs with its closure taken
+/// out, so a call back into it is refused instead of re-entering it.
+struct ExportTable(UnsafeCell<Vec<Export>>);
+unsafe impl Sync for ExportTable {}
+static EXPORTS: ExportTable = ExportTable(UnsafeCell::new(Vec::new()));
+
+/// Runs this mod's export `name` (the caller holds `BUSY`).
+pub(crate) fn run_export(g: &Game<'_>, name: &str, args: &Args) -> Result<Args, ExportError> {
+    // SAFETY: BUSY is held (see `EXPORTS`); no reference into the table is kept across the call.
+    let run = unsafe {
+        let t = &mut *EXPORTS.0.get();
+        let e = t.iter_mut().find(|e| e.name == name).ok_or(ExportError::Missing)?;
+        e.run.take().ok_or(ExportError::Running)?
+    };
+    let mut run = run;
+    let from = g.state.borrow().profiler.actions.then(crate::profile::now_us);
+    let r = run(g, args);
+    if let Some(t) = from {
+        let us = crate::profile::now_us().saturating_sub(t);
+        g.state.borrow_mut().profiler.add(&alloc::format!("command:{name}"), us);
+    }
+    // SAFETY: as above.
+    unsafe {
+        if let Some(e) = (*EXPORTS.0.get()).iter_mut().find(|e| e.name == name) {
+            e.run = Some(run);
+        }
+    }
+    r.map_err(|e| ExportError::Failed(alloc::format!("{e}")))
+}
+
+/// This mod's exports, listed as the bus lists them (for a mod without a bus).
+pub(crate) fn local_exports(module: &str) -> Vec<ExportInfo> {
+    // SAFETY: BUSY is held by the caller (inside an action).
+    unsafe { &*EXPORTS.0.get() }
+        .iter()
+        .map(|e| ExportInfo {
+            module: module.into(),
+            kind: e.kind,
+            name: e.name.clone(),
+            help: e.help.clone(),
+            running: true,
+        })
+        .collect()
+}
+
+/// This mod's entry on the bus: another mod calls one of our exports (see `viper_rt::bus::CallFn`).
+unsafe extern "C" fn bus_call(_kind: u32, name: *const u8, name_len: usize, args: *const u8, args_len: usize, out: *mut u8, out_cap: usize, out_len: *mut usize) -> i32 {
+    *out_len = 0;
+    if BUSY.swap(true, Ordering::Acquire) {
+        return bus::CALL_BUSY; // running on another thread now, or this is a call back into us
+    }
+    let code = (|| {
+        let Phase::Running(rt) = &*PHASE.0.get() else { return (bus::CALL_NOT_RUNNING, Vec::new()) };
+        let Ok(name) = core::str::from_utf8(core::slice::from_raw_parts(name, name_len)) else { return (bus::CALL_NO_EXPORT, Vec::new()) };
+        let Some(args) = Args::decode(core::slice::from_raw_parts(args, args_len)) else { return (bus::CALL_BAD_ARGS, Vec::new()) };
+        if rt.state.try_borrow_mut().is_err() {
+            return (bus::CALL_BUSY, Vec::new());
+        }
+        let game = Game::new(&rt.state, sys::now_ms());
+        match run_export(&game, name, &args) {
+            Ok(r) => (bus::CALL_OK, r.encode()),
+            Err(ExportError::Missing) => (bus::CALL_NO_EXPORT, Vec::new()),
+            Err(ExportError::Running) => (bus::CALL_BUSY, Vec::new()),
+            Err(ExportError::Failed(m)) => (bus::CALL_FAILED, m.into_bytes()),
+        }
+    })();
+    BUSY.store(false, Ordering::Release);
+    let (code, bytes) = code;
+    if bytes.len() > out_cap {
+        if code == bus::CALL_FAILED {
+            let n = out_cap.min(bytes.len());
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n);
+            *out_len = n;
+            return code;
+        }
+        return bus::CALL_TOO_LARGE;
+    }
+    core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+    *out_len = bytes.len();
+    code
+}
+
+/// Actions asked for by name from outside the mod ([`queue_action`]), run on the home thread.
+static NAMED: sys::Mutex<Vec<String>> = sys::Mutex::new(Vec::new());
+/// Set when [`NAMED`] may hold something, so the hook doesn't take the lock on every call.
+static NAMED_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Queues one of the mod's actions by name; it runs on the next hook call on the home thread, as
+/// if its hotkey had been pressed (its errors go to the mod's log). The exported
+/// `viper_queue_action` calls this. Returns 0 when queued, -1 for a name the mod didn't register,
+/// -2 when the mod isn't running (not linked, or `viper.enabled = false`), -3 before the mod's
+/// first hook call (nothing set up yet: try again later), -4 for a name that isn't UTF-8.
+pub fn queue_action(name: &[u8]) -> i32 {
+    let Ok(name) = core::str::from_utf8(name) else { return -4 };
+    if !link::is_linked() {
+        return -3; // also: no imports yet, so not even the lock below can be taken
+    }
+    if !BUSY.swap(true, Ordering::Acquire) {
+        // SAFETY: BUSY is held.
+        let known = match unsafe { &*PHASE.0.get() } {
+            Phase::Uninit => Err(-3),
+            Phase::Off => Err(-2),
+            Phase::Running(rt) => Ok(rt.m.actions.iter().any(|a| a.name == name)),
+        };
+        BUSY.store(false, Ordering::Release);
+        match known {
+            Err(code) => return code,
+            Ok(false) => return -1,
+            Ok(true) => {}
+        }
+    }
+    // Called from inside the hook (BUSY was taken): queue it, the name is checked when it runs.
+    NAMED.lock().push(name.into());
+    NAMED_ANY.store(true, Ordering::Release);
+    0
+}
+
 /// Entry from the hook. `register` is the mod's registration function.
 ///
 /// # Safety
 /// `link` must be the mod's exported link block; call only from the hook entry.
+/// The launcher gate at the game's entry point (see `viper_rt::sys::gate`).
+///
+/// # Safety
+/// `link` must point at the mod's own link block.
+pub unsafe fn gate(link: *const Link) {
+    link::install(link);
+    if link::is_linked() {
+        sys::gate();
+    }
+}
+
 pub unsafe fn dispatch(link: *const Link, register: fn(&mut Mod), name: &str, version: &str) {
     if BUSY.swap(true, Ordering::Acquire) {
         return; // another thread is inside, or re-entered from inside an action
@@ -199,8 +335,24 @@ fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
         return Phase::Off;
     }
 
+    // Settings the mod saved (`mods\<package>\settings.toml`) win over the rest.
+    let (saved, bad) = crate::storage::load_saved(name);
+    problems.extend(bad);
+    if !saved.is_empty() {
+        crate::log!("config: {} saved setting(s) read from mods\\{name}\\{}", saved.len(), crate::storage::SETTINGS_FILE);
+    }
+    cfg.merge(saved.clone());
+    let merged = cfg.clone();
     let mut m = Mod::new(cfg);
+    m.info.name = name.into();
+    m.info.version = version.into();
     register(&mut m);
+    {
+        let i = &m.info;
+        let by = if i.author.is_empty() { String::new() } else { alloc::format!(" by {}", i.author) };
+        let url = if i.url.is_empty() { String::new() } else { alloc::format!(" ({})", i.url) };
+        crate::log!("mod: {} {}{by}{url}{}{}", i.name, i.version, if i.description.is_empty() { "" } else { ": " }, i.description);
+    }
     problems.append(&mut m.problems);
     // viper.toml is read by every mod: with others linked, `[keys]` lines for their actions are
     // not this mod's mistakes.
@@ -219,32 +371,70 @@ fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
     crate::log!("running actions on thread {home} (the thread of the first cheat-input call)");
     let mut m = m;
     let menu = m.menu.take();
+    let mut state = State::with_model_wait(settings.model_wait_ms);
+    state.info = m.info.clone();
+    state.storage = crate::storage::Storage::new(name, merged, saved);
+    state.profiler.report_ms = settings.profile_ms;
+    state.profiler.actions = settings.profile_actions;
+    let on_start = core::mem::take(&mut m.on_start);
+    state.events.zones = core::mem::take(&mut m.zones);
+    let handlers = core::mem::take(&mut m.handlers);
+    let exports = core::mem::take(&mut m.exports);
+    let listed: Vec<(u8, String, String)> = exports.iter().map(|e| (e.kind, e.name.clone(), e.help.clone())).collect();
+    // SAFETY: BUSY is held (we are inside `dispatch`).
+    unsafe { *EXPORTS.0.get() = exports };
+    match bus::Bus::open() {
+        Ok(mut b) => {
+            match b.register(name, version, bus_call, sys::now_ms()) {
+                Some((slot, generation)) => {
+                    let list: Vec<(u8, &str, &str)> = listed.iter().map(|(k, n, h)| (*k, n.as_str(), h.as_str())).collect();
+                    let n = b.set_exports(&list);
+                    if n < list.len() {
+                        crate::log!("bus: only {n} of {} exports fit", list.len());
+                    }
+                    let others = b.mods(sys::now_ms()).iter().filter(|(n, _, run)| *run && n != name).count();
+                    crate::log!("bus: at {:#x}, mod slot {slot} (generation {generation}), {n} export(s); {others} other mod(s) running", b.address());
+                    state.events.seen = b.next_seq();
+                    state.events.bus = Some(b);
+                }
+                None => crate::log!("bus: every mod slot is taken; events and exports stay inside this mod"),
+            }
+        }
+        Err(e) => crate::log!("bus: not available ({e:?}); events and exports stay inside this mod"),
+    }
     Phase::Running(Box::new(Runtime {
         m,
+        handlers,
+        watcher: Default::default(),
         hotkeys,
         settings,
         gate: ThreadGate::new(home),
-        state: RefCell::new(State::default()),
+        state: RefCell::new(state),
         retries: Vec::new(),
-        menu: menu.map(|(index, handler)| MenuRuntime {
-            index,
-            handler,
-            menu: Menu::new(),
-            presses: KeyPresses::new(),
-            queued: Vec::new(),
-            movie: None,
-            failed: false,
-            shown: None,
-        }),
+        on_start,
+        menu: menu.map(|(index, handler)| MenuRuntime::new(index, handler)),
+        images: ImageRuntime::default(),
     }))
 }
 
 impl Runtime {
     fn step(&mut self, now: u64) {
+        if let Some(b) = &self.state.borrow().events.bus {
+            b.beat(now);
+        }
         // Reading the key table is safe on any thread; edges are tracked here, so it doesn't matter
         // how often the handler runs per keyboard update.
         let table = keys::read_game_keyboard();
         let mut fired = self.hotkeys.poll_at(&table, now);
+        if NAMED_ANY.swap(false, Ordering::Acquire) {
+            for name in core::mem::take(&mut *NAMED.lock()) {
+                match self.m.actions.iter().position(|a| a.name == name) {
+                    Some(i) if !fired.contains(&i) => fired.push(i),
+                    Some(_) => {}
+                    None => crate::log!("no action `{name}` to run"),
+                }
+            }
+        }
         if let Some(mr) = &mut self.menu {
             if mr.menu.is_open() {
                 // The menu takes the keyboard: collect its presses (on any thread), and let only the
@@ -274,6 +464,22 @@ impl Runtime {
         };
 
         self.state.borrow_mut().service(now);
+        if !self.on_start.is_empty() && viper_rt::engine::local_ped() != 0 {
+            let game = Game::new(&self.state, now);
+            for mut f in core::mem::take(&mut self.on_start) {
+                if let Err(e) = f(&game) {
+                    crate::log!("start hook failed: {e}");
+                }
+            }
+        }
+        let timers_from = self.profiling().then(crate::profile::now_us);
+        crate::schedule::run_due(&self.state, now);
+        if !self.handlers.is_empty() {
+            self.deliver(now);
+        }
+        if let Some(t) = timers_from {
+            self.state.borrow_mut().profiler.add("timers", crate::profile::now_us().saturating_sub(t));
+        }
         let retries = core::mem::take(&mut self.retries);
         for (i, since) in retries {
             self.run(i, since, now);
@@ -288,7 +494,111 @@ impl Runtime {
                 self.run(i, now, now);
             }
         }
+        self.start_prompt(now);
         self.drive_menu(now);
+        let spec = crate::textures::image_spec(&self.state.borrow());
+        self.images.render(spec);
+        let report = self.state.borrow_mut().profiler.due(now);
+        if report {
+            Game::new(&self.state, now).log_profile();
+        }
+    }
+
+    /// Runs the event handlers: events from mods, then game events, then entity changes.
+    fn deliver(&mut self, now: u64) {
+        let profiling = self.profiling();
+        let game = Game::new(&self.state, now);
+        let Runtime { handlers, watcher, .. } = self;
+        if !handlers.on.is_empty() {
+            let (mut raw, lost) = {
+                let mut s = game.state.borrow_mut();
+                let local = core::mem::take(&mut s.events.local);
+                let mut seen = s.events.seen;
+                let (raw, lost) = match &s.events.bus {
+                    Some(b) => b.read(&mut seen),
+                    None => (Vec::new(), 0),
+                };
+                s.events.seen = seen;
+                let mut all = local;
+                all.extend(raw);
+                (all, lost)
+            };
+            if lost > 0 {
+                crate::log!("events: {lost} event(s) from other mods were overwritten before this mod read them");
+            }
+            for r in raw.drain(..) {
+                let Some(args) = Args::decode(&r.payload) else { continue };
+                let ev = ModEvent { name: r.name, sender: r.sender, args };
+                for (name, f) in handlers.on.iter_mut().filter(|(n, _)| n == "*" || *n == ev.name) {
+                    let from = profiling.then(crate::profile::now_us);
+                    if let Err(e) = f(&game, &ev) {
+                        crate::log!("event `{}` handler failed: {e}", ev.name);
+                    }
+                    if let Some(t) = from {
+                        let label = alloc::format!("event:{name}");
+                        game.state.borrow_mut().profiler.add(&label, crate::profile::now_us().saturating_sub(t));
+                    }
+                }
+            }
+        } else {
+            // Nobody listens: just keep up with the bus.
+            let mut s = game.state.borrow_mut();
+            s.events.local.clear();
+            if let Some(next) = s.events.bus.as_ref().map(|b| b.next_seq()) {
+                s.events.seen = next;
+            }
+        }
+        let (game_paused, entities_paused) = {
+            let s = game.state.borrow();
+            (s.events.game_paused, s.events.entities_paused)
+        };
+        if game_paused {
+            watcher.reset_player();
+        }
+        if entities_paused {
+            watcher.reset_entities();
+        }
+        if !handlers.game.is_empty() && !game_paused {
+            let mut events: Vec<GameEvent<'_>> = Vec::new();
+            watcher.poll(&game, now, &mut events);
+            for ev in &events {
+                for f in handlers.game.iter_mut() {
+                    let from = profiling.then(crate::profile::now_us);
+                    if let Err(e) = f(&game, ev) {
+                        crate::log!("game event `{}` handler failed: {e}", ev.name());
+                    }
+                    if let Some(t) = from {
+                        let label = alloc::format!("event:{}", ev.name());
+                        game.state.borrow_mut().profiler.add(&label, crate::profile::now_us().saturating_sub(t));
+                    }
+                }
+            }
+        }
+        if (!handlers.created.is_empty() || !handlers.removed.is_empty()) && !entities_paused {
+            let mut kinds: Vec<crate::EntityKind> = handlers.created.iter().map(|(k, _)| *k).chain(handlers.removed.iter().map(|(k, _)| *k)).collect();
+            kinds.dedup();
+            kinds.sort_by_key(|k| *k as u8);
+            kinds.dedup();
+            let (created, removed) = watcher.scan(&game, now, &kinds);
+            for e in &created {
+                for (_, f) in handlers.created.iter_mut().filter(|(k, _)| *k == e.kind()) {
+                    if let Err(err) = f(&game, e) {
+                        crate::log!("entity created handler failed: {err}");
+                    }
+                }
+            }
+            for r in &removed {
+                for (_, f) in handlers.removed.iter_mut().filter(|(k, _)| *k == r.kind) {
+                    if let Err(err) = f(&game, r) {
+                        crate::log!("entity removed handler failed: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn profiling(&self) -> bool {
+        self.state.borrow().profiler.actions
     }
 
     fn toggle_menu(&mut self, now: u64) {
@@ -314,23 +624,65 @@ impl Runtime {
         }
     }
 
+    /// Shows a text prompt a mod asked for ([`Game::ask_text`]).
+    fn start_prompt(&mut self, now: u64) {
+        let Some(req) = self.state.borrow_mut().prompt_request.take() else { return };
+        let mr = self.menu.get_or_insert_with(|| MenuRuntime::new(usize::MAX, Box::new(NoMenu)));
+        let game = Game::new(&self.state, now);
+        if mr.failed || mr.menu.is_open() {
+            let why = if mr.failed { "the menu can't be shown" } else { "the mod's menu is open" };
+            crate::log!("text prompt `{}`: not shown, {why}", req.title);
+            if let Err(e) = (req.done)(&game, None) {
+                crate::log!("text prompt: the answer's handler failed: {e}");
+            }
+            return;
+        }
+        let (p, page) = crate::prompt::Prompt::open(req);
+        mr.menu.open(page);
+        mr.presses.sync(&keys::read_game_keyboard());
+        mr.queued.clear();
+        mr.prompt = Some(p);
+        self.state.borrow_mut().prompt_open = true;
+    }
+
     /// Applies the menu's queued key presses and shows the result.
     fn drive_menu(&mut self, now: u64) {
         let Some(mr) = &mut self.menu else { return };
-        let MenuRuntime { handler, menu, queued, .. } = mr;
+        let MenuRuntime { handler, menu, queued, prompt, .. } = mr;
+        let mut answer: Option<Option<String>> = None;
+        if core::mem::take(&mut self.state.borrow_mut().prompt_cancel) && prompt.is_some() {
+            menu.close();
+            answer = Some(None);
+        }
         for (key, shift) in core::mem::take(queued) {
             let Some(input) = Input::from_key(key, shift) else { continue };
-            match menu.input(input) {
-                None | Some(Event::Closed) => {}
-                Some(event) => {
+            match (menu.input(input), prompt.as_mut()) {
+                (Some(event), Some(p)) => {
+                    if let Some(a) = p.event(menu, event) {
+                        answer = Some(a);
+                    }
+                }
+                (None | Some(Event::Closed), None) => {}
+                (Some(event), None) => {
                     let game = Game::new(&self.state, now);
                     if let Err(e) = handler.event(&game, menu, event) {
                         crate::log!("menu: {e}");
                     }
                 }
+                (None, Some(_)) => {}
             }
             if !menu.is_open() {
                 break;
+            }
+        }
+        if let Some(mut p) = prompt.take() {
+            if answer.is_none() && menu.is_open() {
+                *prompt = Some(p);
+            } else {
+                // Answered, or closed some other way (the menu key): cancelled.
+                self.state.borrow_mut().prompt_open = false;
+                let game = Game::new(&self.state, now);
+                p.finish(&game, answer.flatten());
             }
         }
         mr.render();
@@ -340,7 +692,13 @@ impl Runtime {
     fn run(&mut self, i: usize, since: u64, now: u64) {
         let game = Game::new(&self.state, now);
         let a = &mut self.m.actions[i];
-        match (a.run)(&game) {
+        let from = game.state.borrow().profiler.actions.then(crate::profile::now_us);
+        let result = (a.run)(&game);
+        if let Some(t) = from {
+            let us = crate::profile::now_us().saturating_sub(t);
+            game.state.borrow_mut().profiler.add(&alloc::format!("action:{}", a.name), us);
+        }
+        match result {
             Ok(()) => {
                 if since != now {
                     crate::log!("action `{}` done after waiting {} ms", a.name, now - since);
@@ -358,6 +716,57 @@ impl Runtime {
     }
 }
 
+/// The images a mod shows ([`Game::show_image`]): their own instance of the menu movie (its image
+/// layer), created the first time an image is shown.
+#[derive(Default)]
+struct ImageRuntime {
+    movie: Option<ui::Movie>,
+    failed: bool,
+    /// The image set the movie shows now.
+    shown: String,
+}
+
+impl ImageRuntime {
+    fn render(&mut self, spec: String) {
+        if spec == self.shown || self.failed {
+            return;
+        }
+        if self.movie.is_none() {
+            let (slot, _) = link::slot();
+            let name = alloc::format!("viper_images_{slot}");
+            // SAFETY: on the home thread, inside the hook. A scene id apart from the menus' ones.
+            match unsafe { ui::Movie::create(MENU_MOVIE, &name, slot.wrapping_add(0x100)) } {
+                Ok(m) => self.movie = Some(m),
+                Err(e) => {
+                    crate::log!("images: can't be shown: {e}");
+                    self.failed = true;
+                    return;
+                }
+            }
+        }
+        let Some(movie) = &mut self.movie else { return };
+        if !movie.on_screen() {
+            if !movie.ready() {
+                return;
+            }
+            if let Err(e) = movie.show() {
+                crate::log!("images: can't be shown: {e}");
+                self.failed = true;
+                return;
+            }
+        }
+        match movie.invoke("root.viper_images", &[ui::Arg::Str(&spec)]) {
+            None => {}
+            Some(ok) => {
+                if !ok {
+                    crate::log!("images: the movie didn't take the update");
+                }
+                self.shown = spec;
+            }
+        }
+    }
+}
+
 /// A mod's menu while the game runs.
 struct MenuRuntime {
     /// The index of the action that opens and closes it.
@@ -368,13 +777,41 @@ struct MenuRuntime {
     /// Presses seen while open, `(key, shift held)`, applied on the home thread.
     queued: Vec<(Key, bool)>,
     movie: Option<ui::Movie>,
+    /// A text prompt on screen ([`Game::ask_text`]); it has the menu while it is open.
+    prompt: Option<crate::prompt::Prompt>,
     /// The movie couldn't be created; the menu works but isn't shown.
     failed: bool,
     /// What the movie shows now (`None`: hidden).
     shown: Option<View>,
 }
 
+/// The menu of a mod that registered none, made when it first asks for text.
+struct NoMenu;
+
+impl MenuHandler for NoMenu {
+    fn open(&mut self, _: &Game<'_>) -> crate::Result<crate::menu::Page> {
+        Err(Error::NotFound)
+    }
+    fn event(&mut self, _: &Game<'_>, _: &mut Menu, _: Event) -> crate::Result<()> {
+        Ok(())
+    }
+}
+
 impl MenuRuntime {
+    fn new(index: usize, handler: Box<dyn MenuHandler>) -> Self {
+        Self {
+            index,
+            handler,
+            menu: Menu::new(),
+            presses: KeyPresses::new(),
+            queued: Vec::new(),
+            movie: None,
+            prompt: None,
+            failed: false,
+            shown: None,
+        }
+    }
+
     /// Brings the movie up to date with the menu.
     fn render(&mut self) {
         let view = self.menu.view();

@@ -47,6 +47,10 @@ Next time, click `viper.exe` again too.
 `F7` - Clear Wanted Level
 `F8` - Never Wanted
 `F9`  - God Mode
+`F10` - Spawn a Companion
+`F11` - Place a Prop
+`F12` - Entity Inspector (to viper.log)
+`Shift+F12` - What Am I Looking At
 
 ## Default Mods
 1. `viper_trainer`: Spawning vehicles, invincibility, weapons, etc.
@@ -89,6 +93,10 @@ Every update is signed and checked before anything is replaced; the version it r
 **What it does to your files:** your original executable is never changed. VIper writes a modded
 copy next to it (`<game>.viper`) and remakes it by itself whenever your mods change. It isn't an
 `.exe` on purpose: it only runs inside VIper, so always start with `viper.exe`.
+
+**Starting the game another way** (your own VIctory build, a shortcut to the modded copy): keep
+`viper.exe` in the game folder. The modded copy starts it quietly in the background; once the game
+ends it installs VIper updates and picks up changes to `mods\`, so they apply on the next start.
 
 ## Troubleshoot Installation
 
@@ -140,7 +148,8 @@ cd mods/examples/trainer && cargo build --release
 
 Any OS works (macOS, Linux, Windows) with a stable Rust toolchain; no MSVC or Windows SDK is needed,
 since mods link with `rust-lld` against no system libraries. Start from the examples in
-`mods/examples/` (`trainer`, `waypoint`) and read **[Writing a mod](docs/writing-a-mod.md)**.
+`mods/examples/` (`trainer`, `waypoint`, `stopwatch`, `marker`, `loadouts`, `console`, `teleports`,
+`deathcounter`, `filters`, `world-editor`, `billboard`, `photo-mode`, `bodyguard`, `hud_widgets`) and read **[Writing a mod](docs/writing-a-mod.md)**.
 
 ## Contributing
 

@@ -41,6 +41,8 @@ enum Msg {
     Step(usize),
     Skip(usize),
     Status(String),
+    /// Fine-grained progress bar override (0..=100) for long-running steps, or `None` for step-based.
+    Progress(Option<u32>),
     /// The game is starting in this process: close once its window shows (or after a while).
     Ready(u32),
     Fail(String),
@@ -66,7 +68,7 @@ const ID_NO_MODS: usize = 103;
 const ID_MODS_FOLDER: usize = 104;
 const ID_CREDIT: usize = 105;
 /// The Xbox emulator's projects, credited at the bottom of the window.
-const AX_URL: &str = "https://github.com/LooperSalty/AnyXboxX";
+const AX_URL: &str = "https://github.com/DoubleGhosty/cool_fox";
 const VICTORY_URL: &str = "https://github.com/Marvisak/VIctory";
 
 struct Shared {
@@ -85,6 +87,8 @@ struct Shared {
     countdown: Option<u32>,
     /// The folder "Mods folder" opens.
     mods_dir: Option<PathBuf>,
+    /// Optional 0..=100 progress bar override during a long-running step.
+    sub_progress: Option<u32>,
     failed: bool,
     ready_since: Option<Instant>,
     /// The game's process, whose window closes this one.
@@ -159,6 +163,11 @@ impl Progress {
         self.post(Msg::Status(text.into()));
     }
 
+    /// Sets a fine-grained 0..=100 progress bar value, or `None` to return to step-based progress.
+    pub fn progress(&self, pct: Option<u32>) {
+        self.post(Msg::Progress(pct));
+    }
+
     /// The game is starting in process `pid`: the window closes once the game's window shows.
     pub fn ready(&self, pid: u32) {
         self.post(Msg::Ready(pid));
@@ -171,6 +180,11 @@ impl Progress {
         let (tx, rx) = channel();
         self.post(Msg::Choose(text.to_owned(), seconds, tx));
         rx.recv().unwrap_or(Choice::Play)
+    }
+
+    /// What "Open log" opens from now on (the report written after a problem).
+    pub fn set_log(&self, path: &Path) {
+        state().log = path.to_owned();
     }
 
     /// Shows the problem and waits until the window is closed. If this window is gone already
@@ -277,7 +291,7 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
         child(
             link_class.as_ptr(),
             &format!(
-                "Xbox emulator: <a href=\"{AX_URL}\">AnyXboxX</a>'s build of <a href=\"{VICTORY_URL}\">VIctory</a>"
+                "Xbox emulator: <a href=\"{AX_URL}\">cool_fox</a>'s build of <a href=\"{VICTORY_URL}\">VIctory</a>"
             ),
             0,
             px(24),
@@ -304,6 +318,7 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
             choosing: None,
             countdown: None,
             mods_dir: None,
+            sub_progress: None,
             failed: false,
             ready_since: None,
             game_pid: 0,
@@ -360,7 +375,13 @@ fn redraw(s: &Shared) {
             SetWindowTextW(name_label, name.as_ptr());
         }
     }
-    let pos = if s.ready_since.is_some() { 100 } else { done * 100 / n };
+    let pos = if s.ready_since.is_some() {
+        100
+    } else if let Some(pct) = s.sub_progress {
+        pct.min(100) as usize
+    } else {
+        done * 100 / n
+    };
     // SAFETY: as above.
     unsafe {
         SendMessageW(s.bar, PBM_SETPOS, pos, 0);
@@ -420,6 +441,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             let mut s = state();
             match m {
                 Msg::Step(i) => {
+                    s.sub_progress = None;
                     for (j, (_, st)) in s.steps.iter_mut().enumerate() {
                         if j < i && *st != State::Skipped {
                             *st = State::Done;
@@ -437,6 +459,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     let t = wide(&t);
                     // SAFETY: our child window.
                     unsafe { SetWindowTextW(s.status, t.as_ptr()) };
+                }
+                Msg::Progress(pct) => {
+                    s.sub_progress = pct;
                 }
                 Msg::Choose(text, seconds, reply) => {
                     let t = wide(&text);
@@ -626,7 +651,15 @@ pub fn log_to_file() -> PathBuf {
     let dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("VIper");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("launcher.log");
-    if let Ok(file) = std::fs::File::create(&path) {
+    // The first launcher of a start keeps the last start's log as launcher.previous.log; every
+    // other process of the same start (a launcher an update started, the game, the warm-up)
+    // appends, so none of them cuts off what the others wrote.
+    if std::env::var_os(LOG_OWNED).is_none() {
+        let _ = std::fs::rename(&path, dir.join("launcher.previous.log"));
+        // SAFETY: set before this process starts any other thread or process.
+        unsafe { std::env::set_var(LOG_OWNED, "1") };
+    }
+    if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let h = file.as_raw_handle();
         // SAFETY: the file stays open for the life of the process (leaked below).
         unsafe {
@@ -635,7 +668,29 @@ pub fn log_to_file() -> PathBuf {
         }
         std::mem::forget(file);
     }
+    let _ = LOG_PATH.set(path.clone());
+    log_line(&format!(
+        "---- VIper {} launcher, pid {}, {}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        crate::report::utc_now()
+    ));
     path
+}
+
+/// Set for every process of one start once its first launcher has rotated the log.
+const LOG_OWNED: &str = "VIPER_LOG_OWNED";
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Adds `line` to the launcher's log directly (not through stdout, so it is there whatever
+/// became of the standard handles).
+pub fn log_line(line: &str) {
+    use std::io::Write;
+    if let Some(p) = LOG_PATH.get() {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
 }
 
 /// For command-line use (`viper store ...`, `--help`): print into the console it was started

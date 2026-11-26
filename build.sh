@@ -2,6 +2,16 @@
 # Builds dist/:
 #   viper_trainer.dll  the example mod, cross-built for x86_64-pc-windows-msvc
 #   viper_waypoint.dll the example store mod
+#   viper_stopwatch.dll, viper_marker.dll, viper_loadouts.dll  the timers, game UI and weapons examples
+#   viper_console.dll, viper_teleports.dll, viper_deathcounter.dll  console, storage, events
+#   viper_filters.dll  the data files example (screen filters loaded as game data)
+#   viper_world_editor.dll  the world state example
+#   viper_cutscene_skip.dll  the cutscene example
+#   viper_bodyguard.dll  the tasks-and-AI example
+#   viper_photo_mode.dll  the camera example
+#   viper_outfit_editor.dll  the audio and outfits example
+#   viper_billboard.dll  the runtime textures example
+#   viper_hud_widgets.dll  the Scaleform movie example (instructional buttons, timer bar, countdown)
 #   viper-patch        the patcher for this machine, with the example mod built in as its default
 #   viper-patch.exe    the same patcher for Windows (needs x86_64-w64-mingw32-gcc; skipped without it)
 #   viper-<version>-windows.zip  viper-patch.exe with README.txt, viper.toml and licenses (the
@@ -48,6 +58,32 @@ mkdir -p dist
 build_mod mods/examples/trainer
 # The example store mod (listed in store/mods.toml).
 build_mod mods/examples/waypoint
+# The timers-and-commands example.
+build_mod mods/examples/stopwatch
+# The game UI example (help text, subtitles, blips, the waypoint).
+build_mod mods/examples/marker
+# The weapons example (save, restore, refill and strip a loadout).
+build_mod mods/examples/loadouts
+# The console, storage and events examples.
+build_mod mods/examples/console
+build_mod mods/examples/teleports
+build_mod mods/examples/deathcounter
+# The data files example (timecycle modifiers loaded from the mod's own bytes or folder).
+build_mod mods/examples/filters
+# The world state example (clock, date, weather, rain and snow, traffic).
+build_mod mods/examples/world-editor
+# The cutscene example.
+build_mod mods/examples/cutscene-skip
+# The tasks-and-AI example (bodyguards).
+build_mod mods/examples/bodyguard
+# The camera example.
+build_mod mods/examples/photo-mode
+# The audio and outfits example.
+build_mod mods/examples/outfit-editor
+# The runtime textures example.
+build_mod mods/examples/billboard
+# The Scaleform movie example (instructional buttons, timer bar, countdown).
+build_mod mods/examples/hud_widgets
 for extra in "$@"; do
   build_mod "$extra"
 done

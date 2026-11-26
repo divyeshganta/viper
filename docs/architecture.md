@@ -31,6 +31,12 @@ A mod is a `cdylib` built for `x86_64-pc-windows-msvc` with:
 CRT heap), the panic handler (log, then abort), and the few C symbols a freestanding Windows image
 must define (`memcpy` and friends forwarding to the game's, `__chkstk`, `_fltused`).
 
+Every mod also exports `viper_queue_action(name, len) -> i32`, which runs one of its actions by
+name as if its hotkey had been pressed (on the next hook call on the home thread). Tools that drive
+a mod use it, such as a console or a test harness. It
+returns 0 when queued, -1 for an unknown action, -2 when the mod isn't running, -3 before its first
+hook call.
+
 ## The link block
 
 Defined in `viper-layout` (`Link`, magic `VIPRLNK1`, `ABI_VERSION`). The patcher fills it:
@@ -58,7 +64,41 @@ game's, in order, so the table stays sorted.
 
 At run time a mod that is one of several logs to `mods/<package name>.log` instead of `viper.log`,
 and doesn't complain about `[keys]` entries in `viper.toml` that belong to the other mods. Its own
-settings come from `mods/<file name>.toml`, embedded when the game is patched.
+settings come from `mods/<file name>.toml`, embedded when the game is patched, and from
+`mods/<package name>/settings.toml`, which the mod itself may write (`Game::settings`).
+
+### The bus between mods
+
+Mods share no statics, so events and calls between them go through one block of memory every mod
+finds on its own (`viper_rt::bus`): the first mod to start commits 256 KiB at a fixed address in
+the middle of the user address space with the game's `VirtualAlloc` (the first of four candidate
+addresses that is free) and writes a header (magic `VIPRBUS1`, layout version); later mods find it
+there by the header (checked with `VirtualQueryEx` before it is read). No patcher support and no
+game memory is involved, and a mod loaded later by a tool finds the same block. Everything in it is
+plain `#[repr(C)]` data under a slim reader/writer lock in the block:
+
+* 64 mod slots: package name, version, generation (a new copy of a mod takes over its slot), a
+  heartbeat refreshed on every hook call, and the mod's call entry (`bus::CallFn`);
+* 512 export slots: owning mod, kind (export or console command), name, usage;
+* a ring of 256 events: sequence number, sender, name, up to 448 bytes of arguments.
+
+Arguments and results are `bus::Args` in a small tagged encoding (integers, numbers, booleans,
+text, positions), so mods built by different compilers agree. A call goes straight to the other
+mod's call entry, which takes that mod's dispatcher lock (refusing with "busy" if it is held),
+runs the export with that mod's own `Game`, and returns. A caller refuses a mod whose heartbeat is
+over 5 s old or whose entry is no longer executable memory. Mods built on another layout version
+don't share a bus with these; without a bus (no free address), events and exports work inside the
+mod only.
+
+### Optional imports
+
+The runtime reaches a few more of the game's imports than the link block lists (folders, listing
+and renaming files, `VirtualAlloc`/`VirtualQueryEx`): `viper_layout::game::OPTIONAL_IMPORTS` gives
+their import-address-table slots in the supported build, the patcher checks each slot is the
+import it names, and the runtime reads the function from the slot. (The import directory's name
+tables are not intact in the running game, so looking them up by name at run time doesn't work.)
+Adding one needs no new link ABI; a build without the slot has the feature report itself
+unavailable.
 
 ## What the patcher does
 
@@ -81,7 +121,11 @@ settings come from `mods/<file name>.toml`, embedded when the game is patched.
    writes a `jmp` to the hook entry over them, and makes the trampoline `hook_resume`. The
    trampoline repeats the handler's prologue at the same offsets, so the handler's own unwind data
    is registered for it. (The layout also supports hooking a `call`/`jmp rel32` by retargeting it.)
-7. Recomputes the PE checksum and re-reads the output to check every promise above.
+7. When a mod exports `viper_gate` (every mod built with `viper::register!` since 0.1.6), moves
+   the **entry point** to a stub in `.viper`: `push rcx; push rdx; sub rsp, 0x28; call viper_gate;
+   add rsp, 0x28; pop rdx; pop rcx; jmp <original entry>`, with unwind data of its own. Only the
+   first mod's gate runs.
+8. Recomputes the PE checksum and re-reads the output to check every promise above.
 
 The input file is never written.
 
@@ -91,6 +135,14 @@ The hook entry is a short assembly stub. It saves the argument registers (`rcx`,
 `xmm0`–`xmm3`), calls the dispatcher, restores them, and jumps to `hook_resume` (the trampoline), so
 the dispatcher runs first and the cheat-input handler then runs exactly as it would have. It has
 proper unwind data.
+
+**The launcher gate** (`viper_rt::sys::gate`) runs once, at the entry point, before the game's own
+start-up. When the game was started some other way than by `viper.exe` (neither `VIPER_LAUNCHED`
+nor VIctory's restart variable is set), it starts `viper.exe --gate "<this file>" <pid>` from the
+game's folder without a window, through the game's own `LoadLibraryExW`/`GetProcAddress` imports,
+and returns at once. That process waits for the game to end, then installs VIper updates (asking
+first) and remakes the modded copy from the original next to it and the `mods` folder, so updates
+and mod changes apply on the next start. No `viper.exe` beside the game: nothing happens.
 
 The dispatcher (`crates/viper/src/runtime.rs`):
 
@@ -126,8 +178,8 @@ the dispatcher at a time, and it refuses re-entry.
 | Crate | `no_std` | Host-tested |
 |---|---|---|
 | `viper-layout`: build description, link ABI, `Build::verify` | yes | verification against fake images, ABI layout, table consistency |
-| `viper-rt`: sys, log, config, keys, hash, math, engine | yes (+ `alloc`) | config parsing, key names and chords, the keyboard table, press detection, name hashing, math |
-| `viper`: the SDK and dispatcher | yes (+ `alloc`) | registration, hotkey overrides and conflicts, mod settings, ids, thread gating |
+| `viper-rt`: sys, log, config, keys, hash, math, bus, engine | yes (+ `alloc`) | config parsing and write-back, key names and chords, the keyboard table, press detection, name hashing, math, the bus layout and argument encoding |
+| `viper`: the SDK and dispatcher | yes (+ `alloc`) | registration, hotkey overrides and conflicts, mod settings, ids, thread gating, store format and mod-folder paths, game-event comparison (player state, pool diffs, zones), console completion, profiler |
 | `viper-patch`: PE handling, patching, the mods folder, signed updates and the store, CLI | no | full patch of a synthetic game image (branch and prologue hooks) with a synthetic mod and with the built example mod; refusals; chaining several mods; signature, version, index-serial and path checks; the supported build when `VIPER_GAME_EXE` is set |
 | `viper-release`: key generation, update manifest, store index, signing | no | (maintainer tool; its output is checked by `viper-patch`'s parsers when signing) |
 

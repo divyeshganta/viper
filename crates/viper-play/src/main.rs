@@ -25,6 +25,8 @@
 #[cfg(windows)]
 mod launch;
 #[cfg(windows)]
+mod report;
+#[cfg(windows)]
 mod system;
 #[cfg(windows)]
 mod tuned;
@@ -57,8 +59,10 @@ GPL-3.0-or-later. Settings: viper.toml next to the game. Logs: %LOCALAPPDATA%\\V
 (starting the game), viper.log next to the game (the mods, once the game runs).
 ";
 
-/// The AnyXboxX commit whose VIctory is built in (the rev in Cargo.toml).
-const AX_REV: &str = "3e258c88205db6dd0a5db30cd65ce326d7aa4b10";
+/// The cool_fox (VIctory) commit built in (the rev in Cargo.toml): VIper's fork of cool_fox,
+/// which is cool_fox f4b48ad plus two changes: pipelines that crashed the driver's compiler in the
+/// warm-up are left out, and every controller belongs to the signed-in user.
+const COOL_FOX_REV: &str = "315e0b3c6a7eb947ec5c47336ba19c0068284c81";
 
 /// `viper --license`: what the GPL asks to go with the program, since it ships as viper.exe alone.
 fn license() -> String {
@@ -67,8 +71,7 @@ fn license() -> String {
          it is licensed under the GNU General Public License, version 3 or (at your option) any later\n\
          version, without any warranty. Complete source code:\n\
          \x20 VIper:   https://github.com/viper-community/viper/tree/v{version}\n\
-         \x20 VIctory, as AnyXboxX builds it: https://github.com/LooperSalty/AnyXboxX/tree/{AX_REV}\n\
-         \x20          (third_party/victory, unmodified; VIctory: https://github.com/Marvisak/VIctory)\n\
+         \x20 VIctory (cool_fox, VIper's fork): https://github.com/viper-community/cool_fox/tree/{COOL_FOX_REV}\n\
          The menu font is DejaVu Sans (license below).\n\n\
          ==== GNU General Public License, version 3 ====\n\n{gpl}\n\
          ==== VIper: GNU Lesser General Public License, version 2.1 ====\n\n{lgpl}\n\
@@ -88,10 +91,26 @@ const RELAUNCH_ENV: &str = "VICTORY_RELAUNCHED_FROM";
 /// say why it stopped; VIctory restarts the game with the same arguments.
 const PLAY_ARG: &str = "--play";
 
-/// Internal: `viper --warm <game folder>` warms VIctory's shader cache (see `warm`), printing
-/// `progress <n>` lines for the launcher.
+/// Internal: `viper --warm <game folder>` warms VIctory's shader and GPU pipeline caches (see
+/// `warm`), printing `phase ...`, `progress <n>`, and `pso_progress <done> <total>` lines for the
+/// launcher.
 #[cfg_attr(not(windows), allow(dead_code))]
 const WARM_ARG: &str = "--warm";
+
+/// Internal: `viper --warm-pso <comma-separated pipeline indices>` compiles a batch of GPU PSOs
+/// in an isolated child process so a GPU driver crash or hang only costs one pipeline.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WARM_PSO_ARG: &str = "--warm-pso";
+
+/// Internal: `viper --gate <modded copy> [<pid>]`, started by the launcher gate inside a game that
+/// was started without this program (see `viper_rt::sys::gate`). No window: waits for that game to
+/// end, then installs updates (asking first, as always) and remakes the modded copy, so both apply
+/// on the next start.
+#[cfg_attr(not(windows), allow(dead_code))]
+const GATE_ARG: &str = "--gate";
+
+/// Set for the game this program starts, so that its launcher gate does nothing.
+const LAUNCHED_ENV: &str = "VIPER_LAUNCHED";
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -122,6 +141,24 @@ fn main() {
                 1
             }
         });
+    }
+    #[cfg(windows)]
+    if first == WARM_PSO_ARG {
+        let Some(indices) = args.get(1).and_then(|a| a.to_str()) else {
+            exit(2);
+        };
+        victory_core::logging::init("warn");
+        exit(match warm::run_pso(indices) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                1
+            }
+        });
+    }
+    #[cfg(windows)]
+    if first == GATE_ARG {
+        exit(gate(&args));
     }
     if first == PLAY_ARG {
         let Some(exe) = args.get(1) else {
@@ -195,6 +232,8 @@ trait Report {
     fn step(&self, i: usize);
     fn skip(&self, i: usize);
     fn status(&self, text: &str);
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn progress(&self, pct: Option<u32>);
     /// The game is starting in process `pid`.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn started(&self, pid: u32);
@@ -221,21 +260,24 @@ const CHOOSE_SECONDS: u32 = 3;
 impl Report for ui::Progress {
     fn step(&self, i: usize) {
         ui::Progress::step(self, i);
-        println!("== {}", STEPS[i]);
+        ui::log_line(&format!("== {}", STEPS[i]));
     }
     fn skip(&self, i: usize) {
         ui::Progress::skip(self, i);
     }
     fn status(&self, text: &str) {
         ui::Progress::status(self, text);
-        println!("{text}");
+        ui::log_line(text);
+    }
+    fn progress(&self, pct: Option<u32>) {
+        ui::Progress::progress(self, pct);
     }
     fn started(&self, pid: u32) {
         ui::Progress::ready(self, pid);
     }
     fn choose(&self, text: &str, mods_dir: &std::path::Path) -> Choice {
         let c = ui::Progress::choose(self, text, CHOOSE_SECONDS, mods_dir);
-        println!("choice: {c:?}");
+        ui::log_line(&format!("choice: {c:?}"));
         c
     }
 }
@@ -252,6 +294,7 @@ impl Report for Lines {
     fn status(&self, text: &str) {
         println!("{text}");
     }
+    fn progress(&self, _: Option<u32>) {}
     fn started(&self, _: u32) {}
     fn choose(&self, _: &str, _: &std::path::Path) -> Choice {
         Choice::Play
@@ -263,17 +306,19 @@ fn launcher(args: &[OsString]) -> i32 {
     let log = ui::log_to_file();
     let since = std::time::SystemTime::now();
     let window = ui::Progress::open("VIper", &STEPS, &log);
+    // On a problem: a short message in the window, and everything else in one report that
+    // "Open log" opens and the player can send.
+    let fail = |window: ui::Progress, short: String, code: i32| {
+        let report = report::write(&short, since, &log);
+        window.set_log(&report);
+        window.fail(format!("{short}\n\nClick Open log for the full report, and send it to us if you ask for help."));
+        code
+    };
     match run(args, &window) {
         // The window closed itself when the game's window came up; the game has ended now.
         Ok(0) => 0,
-        Ok(code) => {
-            window.fail(system::explain_stop(code, since, &log));
-            code
-        }
-        Err(e) => {
-            window.fail(format!("{e}\n\nDetails: {}", log.display()));
-            1
-        }
+        Ok(code) => fail(window, system::explain_stop(code, since), code),
+        Err(e) => fail(window, e, 1),
     }
 }
 
@@ -395,7 +440,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             c
         }
     };
-    cmd.args(game_args).current_dir(&game_dir);
+    cmd.args(game_args).current_dir(&game_dir).env(LAUNCHED_ENV, "1");
     // VIctory's step-by-step messages fill gigabytes over a session: warnings and errors only,
     // unless the player asks for more (VICTORY_LOG=info).
     if std::env::var_os("VICTORY_LOG").is_none() && std::env::var_os("RUST_LOG").is_none() {
@@ -459,14 +504,15 @@ fn update(args: &[OsString]) -> Result<Option<i32>, String> {
     }
 }
 
-/// Runs `viper --warm` for `game_dir`, showing its progress. A failed warm-up is reported and the
-/// game starts anyway (it then translates its shaders while it plays, as without one).
+/// Runs `viper --warm` for `game_dir`, showing two-stage progress (CPU shader translation, then
+/// GPU PSO compilation) and blocking game launch until both stages complete. A failed
+/// warm-up is reported and the game starts anyway (it then translates/compiles on demand).
 #[cfg(windows)]
 fn warm_up(game_dir: &std::path::Path, r: &dyn Report) {
     use std::io::{BufRead, BufReader};
-    const NOTE: &str = "The first start translates the game's shaders for your graphics card: \
-                        about 5 to 10 minutes, once. Later starts skip this.";
-    r.status(NOTE);
+    const NOTE: &str = "First start only: preparing shaders for your graphics card. Later starts skip this.";
+    r.status(&format!("Translating shaders...\n{NOTE}"));
+    r.progress(Some(0));
     if let Some(free) = system::free_cache_gib() {
         if free < 15 {
             r.status(&format!("Skipped: only {free} GB free for the shader cache (it needs up to 15 GB)."));
@@ -482,11 +528,12 @@ fn warm_up(game_dir: &std::path::Path, r: &dyn Report) {
             return;
         }
     };
-    let child = std::process::Command::new(me)
-        .arg(WARM_ARG)
+    let mut cmd = std::process::Command::new(me);
+    cmd.arg(WARM_ARG)
         .arg(game_dir)
-        .stdout(std::process::Stdio::piped())
-        .spawn();
+        .stdout(std::process::Stdio::piped());
+    tuned::apply_cache_dir(&mut cmd);
+    let child = cmd.spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -497,26 +544,97 @@ fn warm_up(game_dir: &std::path::Path, r: &dyn Report) {
     if let Some(out) = child.stdout.take() {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             println!("{line}");
-            if let Some(n) = line.strip_prefix("progress ") {
-                let mins = started.elapsed().as_secs() / 60;
-                r.status(&format!("{NOTE}\n{n} shaders prepared ({mins} min so far)."));
+            let mins = started.elapsed().as_secs() / 60;
+            if line == "phase 1" {
+                r.progress(Some(0));
+                r.status(&format!("Translating shaders...\n{NOTE}"));
+            } else if let Some(n) = line.strip_prefix("progress ") {
+                if let Ok(count) = n.trim().parse::<usize>() {
+                    // Stage 1 covers 0..40% of the bar (~14,000 shaders in the title).
+                    let pct = ((count * 40) / 14_000).min(40) as u32;
+                    r.progress(Some(pct));
+                }
+                r.status(&format!("Translating shaders ({n} prepared, {mins} min so far)...\n{NOTE}"));
+            } else if let Some(total) = line.strip_prefix("phase 2 ") {
+                r.progress(Some(40));
+                r.status(&format!("Compiling GPU shaders (0 / {total})...\n{NOTE}"));
+            } else if let Some(rest) = line.strip_prefix("pso_progress ") {
+                let mut parts = rest.split_whitespace();
+                if let (Some(done), Some(total)) = (parts.next(), parts.next()) {
+                    if let (Ok(d), Ok(t)) = (done.parse::<usize>(), total.parse::<usize>()) {
+                        let pct = if t > 0 { 40 + ((d * 60) / t).min(60) } else { 100 };
+                        r.progress(Some(pct as u32));
+                    }
+                    r.status(&format!("Compiling GPU shaders ({done} / {total}, {mins} min so far)...\n{NOTE}"));
+                }
             }
         }
     }
     match child.wait() {
-        Ok(s) if s.success() => println!("warm-up done in {} s", started.elapsed().as_secs()),
+        Ok(s) if s.success() => {
+            r.progress(Some(100));
+            println!("warm-up done in {} s", started.elapsed().as_secs());
+        }
         Ok(s) => println!("warm-up stopped (code {:?}); the game translates the rest while it plays", s.code()),
         Err(e) => println!("warm-up lost: {e}"),
+    }
+}
+
+/// `--gate <modded copy> [<pid>]`: see [`GATE_ARG`].
+#[cfg(windows)]
+fn gate(args: &[OsString]) -> i32 {
+    // One log with the launcher's, appended to (the game's own start rotated nothing).
+    // SAFETY: before any other thread starts.
+    unsafe { std::env::set_var("VIPER_LOG_OWNED", "1") };
+    ui::log_to_file();
+    let Some(copy) = args.get(1).map(PathBuf::from) else {
+        return 2;
+    };
+    let pid = args.get(2).and_then(|a| a.to_str()).and_then(|p| p.parse::<u32>().ok());
+    ui::log_line(&format!("gate: {} started without viper.exe (pid {pid:?})", copy.display()));
+    if let Some(pid) = pid {
+        wait_for_process(pid);
+        ui::log_line("gate: the game ended");
+    }
+    // The update hands over to the new program with the same arguments (without the pid there is
+    // nothing to wait for any more).
+    let again: Vec<OsString> = args.iter().take(2).cloned().collect();
+    match update(&again) {
+        Ok(Some(code)) => return code,
+        Ok(None) => {}
+        Err(e) => ui::log_line(&format!("gate: {e}")),
+    }
+    match viper_patch::easy::refresh_copy(&copy) {
+        Ok(true) => ui::log_line(&format!("gate: remade {} for the next start", copy.display())),
+        Ok(false) => ui::log_line("gate: the modded copy is up to date"),
+        Err(e) => {
+            ui::log_line(&format!("gate: {e}"));
+            return 1;
+        }
+    }
+    0
+}
+
+/// Returns when process `pid` has ended (at once if it can't be opened).
+#[cfg(windows)]
+fn wait_for_process(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+    // SAFETY: plain handle use; closed once.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !h.is_null() {
+            WaitForSingleObject(h, INFINITE);
+            CloseHandle(h);
+        }
     }
 }
 
 /// `--play`: the game, with the built-in VIctory, in this process.
 #[cfg(windows)]
 fn play(exe: &std::path::Path) -> Result<i32, String> {
-    // As VIctory's own front end starts (AnyXboxX's build).
-    victory_core::heapcount::enable(std::env::var_os("VICTORY_HEAP_COUNT").is_some_and(|v| v == "1"));
     victory_core::logging::init("info");
-    launch::run(exe, launch::Unimplemented::Trap, false, true, launch::Console::SeriesX, &|| {})
+    launch::run(exe, launch::Unimplemented::Trap, false, true, launch::Console::SeriesS, &|| {})
         .map_err(|e| format!("{e:#}"))?;
     Ok(0)
 }

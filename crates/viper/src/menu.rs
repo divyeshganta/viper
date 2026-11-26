@@ -40,8 +40,8 @@ pub enum Input {
 }
 
 impl Input {
-    /// The menu input for a key press, if the key means one. Letters, digits and space type into
-    /// the search field.
+    /// The menu input for a key press, if the key means one. Letters, digits, space, `-` (Minus or
+    /// NumpadSubtract), `.` (Period or NumpadDecimal) and `,` type into the search field.
     pub fn from_key(key: Key, shift: bool) -> Option<Input> {
         Some(match key {
             Key::Up | Key::Numpad8 => Input::Up,
@@ -52,6 +52,10 @@ impl Input {
             Key::Escape | Key::Numpad0 => Input::Back,
             Key::Backspace => Input::Erase,
             Key::Space => Input::Char(' '),
+            Key::Minus if shift => Input::Char('_'),
+            Key::Minus | Key::NumpadSubtract => Input::Char('-'),
+            Key::Period | Key::NumpadDecimal => Input::Char('.'),
+            Key::Comma => Input::Char(','),
             k => {
                 let vk = k.vk();
                 match vk {

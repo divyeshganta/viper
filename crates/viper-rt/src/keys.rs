@@ -90,6 +90,9 @@ keys! {
     F1 = 0x70, "F1"; F2 = 0x71, "F2"; F3 = 0x72, "F3"; F4 = 0x73, "F4";
     F5 = 0x74, "F5"; F6 = 0x75, "F6"; F7 = 0x76, "F7"; F8 = 0x77, "F8";
     F9 = 0x78, "F9"; F10 = 0x79, "F10"; F11 = 0x7A, "F11"; F12 = 0x7B, "F12";
+    Comma = 0xBC, "Comma";
+    Minus = 0xBD, "Minus";
+    Period = 0xBE, "Period";
 }
 
 impl Key {

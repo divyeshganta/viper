@@ -15,6 +15,12 @@ give_weapons = "F6"
 clear_wanted = "F7"
 never_wanted = "F8"
 invincible = "F9"
+spawn_companion = "F10"
+spawn_prop = "F11"
+# Logs the nearest people, vehicles and objects (model, distance, speed, health) to viper.log.
+inspect = "F12"
+# Shows what lies straight ahead of the player (a person, vehicle, object or the world).
+look = "Shift+F12"
 
 [mod]
 # The vehicle to spawn: the name the game shows ("Banshee", or "Bravado Banshee") or its 64-bit model
@@ -22,6 +28,10 @@ invincible = "F9"
 # the game's vehicle cheats). Models that aren't loaded are spawned through the game's vehicle
 # cheat, which counts as a cheat used.
 # vehicle = "Banshee"
+# The ped and prop models spawn_companion and spawn_prop use (64-bit model hashes). Without them the
+# trainer copies the nearest ped (or the player) and the nearest prop.
+# companion = "0x95460BFDB3907738"
+# prop = "0x..."
 # Weapons to give (comma-separated names) and the ammo for each.
 # e.g. weapons = "0x63701876, 0x77080f3e" (names or 32-bit hashes)
 ammo = 250

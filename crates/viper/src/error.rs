@@ -29,6 +29,18 @@ pub enum Error {
     Refused(&'static str),
     /// This feature's game addresses aren't known for this build yet.
     Unsupported(&'static str),
+    /// A file couldn't be read or written (what, e.g. "can't write the store").
+    Io(&'static str),
+    /// Another mod (by [`Game::call_export`](crate::Game::call_export)) is not there, not running,
+    /// or has no such export.
+    NoSuchExport,
+    /// The other mod is busy (running on another thread right now, or calling back into the
+    /// caller); try again on a later call.
+    Busy,
+    /// An export or command returned an error (its text is in its mod's log, or the message).
+    Failed(&'static str),
+    /// Not ready yet (a movie that hasn't run its first frame); try again on a later call.
+    NotReady,
 }
 
 impl fmt::Display for Error {
@@ -46,6 +58,11 @@ impl fmt::Display for Error {
             Error::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
             Error::Refused(what) => write!(f, "the game refused: {what}"),
             Error::Unsupported(what) => write!(f, "not supported in this build yet: {what}"),
+            Error::Io(what) => write!(f, "file error: {what}"),
+            Error::NoSuchExport => f.write_str("no such mod or export (or the mod isn't running)"),
+            Error::Busy => f.write_str("the other mod is busy; try again"),
+            Error::NotReady => f.write_str("not ready yet"),
+            Error::Failed(what) => write!(f, "failed: {what}"),
         }
     }
 }

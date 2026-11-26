@@ -5,6 +5,7 @@
 // Build: ./build.sh (needs Haxe 4); the output is committed as menu.swf. Preview with sample data:
 // ./build.sh -D viper_preview_main (or _spawn), then open menu.swf in any SWF player.
 
+import flash.display.Loader;
 import flash.display.Shape;
 import flash.display.Sprite;
 import flash.text.Font;
@@ -12,6 +13,8 @@ import flash.text.TextField;
 import flash.text.TextFieldAutoSize;
 import flash.text.TextFormat;
 import flash.text.TextFormatAlign;
+import flash.events.Event;
+import flash.net.URLRequest;
 
 @:font("DejaVuSans.ttf", "\u0020-\u007E\u00A0-\u00FF\u2026\u203A")
 class MenuFont extends Font {}
@@ -173,16 +176,67 @@ class MenuView extends Sprite {
 	}
 }
 
+/**
+ * Images a mod shows on screen (game textures, by `img://<dictionary key>/<texture hash>`), on a
+ * layer under the menu. VIper calls `root.viper_images(spec)` with the whole set whenever it
+ * changes: one image per line, `url \t x \t y \t width \t height` in stage pixels (1920x1080).
+ */
+class ImageLayer extends Sprite {
+	var shown:Map<String, Loader> = new Map();
+
+	public function new() {
+		super();
+	}
+
+	@:keep public function viper_images(spec:String):Bool {
+		var keep = new Map<String, Bool>();
+		var lines = spec == null || spec == "" ? [] : spec.split("\n");
+		for (line in lines) {
+			var f = line.split("\t");
+			if (f.length < 5) continue;
+			var key = line;
+			keep.set(key, true);
+			if (shown.exists(key)) continue;
+			var l = new Loader();
+			l.x = Std.parseFloat(f[1]);
+			l.y = Std.parseFloat(f[2]);
+			var w = Std.parseFloat(f[3]), h = Std.parseFloat(f[4]);
+			l.contentLoaderInfo.addEventListener(Event.COMPLETE, function(_) {
+				l.width = w;
+				l.height = h;
+			});
+			l.load(new URLRequest(f[0]));
+			addChild(l);
+			shown.set(key, l);
+		}
+		for (key in [for (k in shown.keys()) k]) {
+			if (!keep.exists(key)) {
+				var l = shown.get(key);
+				removeChild(l);
+				l.unload();
+				shown.remove(key);
+			}
+		}
+		return true;
+	}
+}
+
 /** Entry point: the movie's root is Haxe's boot clip, so the menu is added to it. */
 class Menu {
 	static function main() {
 		// The movie's root is Haxe's boot clip: put the menu on it and publish the two entry points
 		// there, as `root.viper_set` / `root.viper_hide` (fields MenuBuild adds to it).
 		var m = new MenuView();
+		var images = new ImageLayer();
 		var root:Dynamic = flash.Lib.current;
+		root.addChild(images);
 		root.addChild(m);
+		root.viper_images = images.viper_images;
 		root.viper_set = m.viper_set;
 		root.viper_hide = m.viper_hide;
+		#if viper_preview_images
+		images.viper_images("https://example.org/x.png\t100\t100\t256\t256");
+		#end
 		#if viper_preview_main
 		m.viper_set("VIper", null, "1/2", "s\tSpawn vehicle\t\n1\tInvincible\t", 0, "Pick a vehicle to spawn next to you.");
 		#elseif viper_preview_spawn

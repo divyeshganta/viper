@@ -68,3 +68,18 @@ pub(crate) fn import(i: Imp) -> usize {
         read_volatile(slot)
     }
 }
+
+/// The function behind one of the game's imports that is not in the link block (`IMPORTS`): read
+/// from its import slot as `viper_layout::game::optional_imports` gives it for the running build
+/// (the patcher checked the slot names that import). `None` when the build has no slot for it or
+/// the slot is empty; features built on such an import report themselves unavailable.
+pub fn optional_import(func: &str) -> Option<usize> {
+    if !is_linked() {
+        return None;
+    }
+    let slot = viper_layout::game::optional_imports(game_timestamp()).iter().find(|s| s.name == func)?;
+    // SAFETY: an IAT slot of the game image (patcher-checked), filled by the loader before the
+    // game ran; plain pointer-sized read.
+    let f = unsafe { read_volatile(game_addr(slot.rva) as *const usize) };
+    (f != 0).then_some(f)
+}

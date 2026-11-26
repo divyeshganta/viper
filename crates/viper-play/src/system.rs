@@ -1,7 +1,7 @@
 //! What the launcher checks about this PC before the game starts (graphics adapters, free
 //! memory), and how it explains a game that stopped (VIctory's crash log).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 /// The game needs about this much commit memory (RAM plus paging file), in GiB.
@@ -64,16 +64,19 @@ pub fn controls() -> String {
     }
 }
 
-struct Adapter {
-    name: String,
-    vendor: u32,
-    dedicated_mb: u64,
+pub(crate) struct Adapter {
+    pub name: String,
+    pub vendor: u32,
+    pub dedicated_mb: u64,
+    /// The user-mode driver's version (a.b.c.d), as the driver reports it.
+    pub driver: Option<String>,
 }
 
 /// The hardware graphics adapters in DXGI's order; VIctory uses the first one (Windows' per-app
 /// graphics preference changes the order).
-fn adapters() -> Vec<Adapter> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+pub(crate) fn adapters() -> Vec<Adapter> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
     let mut out = Vec::new();
     // SAFETY: plain DXGI queries; no device is made.
     unsafe {
@@ -88,18 +91,34 @@ fn adapters() -> Vec<Adapter> {
                 continue;
             }
             let len = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            let driver = a.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| {
+                let v = v as u64;
+                format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
+            });
             out.push(Adapter {
                 name: String::from_utf16_lossy(&d.Description[..len]),
                 vendor: d.VendorId,
                 dedicated_mb: d.DedicatedVideoMemory as u64 >> 20,
+                driver,
             });
         }
     }
     out
 }
 
+/// Installed RAM, in GiB.
+pub(crate) fn ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a plain query into a zeroed struct of the documented size.
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut m) != 0).then(|| (m.ullTotalPhys + (1 << 29)) >> 30)
+    }
+}
+
 /// Free and total commit memory (RAM plus paging file), in GiB.
-fn commit_gib() -> Option<(u64, u64)> {
+pub(crate) fn commit_gib() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: a plain query into a zeroed struct of the documented size.
     unsafe {
@@ -111,33 +130,29 @@ fn commit_gib() -> Option<(u64, u64)> {
 
 /// What to tell the player when the game stopped with `code`: VIctory's crash report from this
 /// start (if it wrote one), in plain words where the cause is known.
-pub fn explain_stop(code: i32, since: SystemTime, log: &Path) -> String {
+pub fn explain_stop(code: i32, since: SystemTime) -> String {
     let crash = newest_crash_log(since);
     let tail = crash.as_ref().map(|(_, t)| t.as_str()).unwrap_or("");
     let lower = tail.to_ascii_lowercase();
-    let mut msg = if lower.contains("device removed") || lower.contains("host gpu failure") {
-        "The game stopped: the graphics card refused one of the game's commands (\"device removed\").\n\
-         Make sure your graphics driver is up to date and that VIper is the newest version. If it keeps \
-         happening, the README's Troubleshoot Installation section has more."
+    let msg = if lower.contains("device removed") || lower.contains("host gpu failure") {
+        "The game stopped: the graphics card refused one of the game's commands (\"device removed\"). \
+         Update your graphics driver and VIper."
             .to_string()
     } else if lower.contains("1455") || lower.contains("paging file") {
-        "The game ran out of memory. Close other programs or enlarge the paging file (the game needs \
-         about 33 GB of RAM plus paging file)."
+        "The game ran out of memory: close other programs or enlarge the paging file (it needs about \
+         33 GB of RAM plus paging file)."
             .to_string()
+    } else if lower.contains("amdxc64") || lower.contains("nvwgf2um") || lower.contains("igc64") {
+        "The game stopped: the graphics driver crashed while preparing a shader.".to_string()
     } else {
         format!("The game stopped unexpectedly (code {:#x}).", code as u32)
     };
-    if let Some((path, tail)) = &crash {
-        let last: Vec<&str> = tail.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-        msg.push_str(&format!("\n\nCrash report ({}):\n{}", path.display(), last.join("\n")));
-    }
-    msg.push_str(&format!("\n\nDetails: {}", log.display()));
-    println!("{msg}");
+    crate::ui::log_line(&msg);
     msg
 }
 
 /// The newest `crashes.log` VIctory wrote since `since`, with its last few KB.
-fn newest_crash_log(since: SystemTime) -> Option<(PathBuf, String)> {
+pub(crate) fn newest_crash_log(since: SystemTime) -> Option<(PathBuf, String)> {
     let data = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("victory").join("data");
     let newest = std::fs::read_dir(&data)
         .ok()?
@@ -150,11 +165,6 @@ fn newest_crash_log(since: SystemTime) -> Option<(PathBuf, String)> {
     let bytes = std::fs::read(&newest).ok()?;
     let tail = &bytes[bytes.len().saturating_sub(4096)..];
     Some((newest, String::from_utf8_lossy(tail).into_owned()))
-}
-
-/// Dedicated memory of the graphics adapter VIctory will use (DXGI's first), in MB.
-pub fn first_adapter_vram_mb() -> Option<u64> {
-    adapters().first().map(|a| a.dedicated_mb)
 }
 
 /// Free space where VIctory keeps its cache (its configured folder, by default under

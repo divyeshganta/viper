@@ -165,6 +165,53 @@ impl Config {
         out
     }
 
+    /// Removes every value of a fully qualified key. Returns whether there was one.
+    pub fn remove(&mut self, key: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+        self.entries.len() != before
+    }
+
+    /// The sections that have values, in first-use order (`"viper"`, `"keys"`, `"mod"`,
+    /// `"mod.teleports"`, ...): a key's section is everything before its last dot.
+    pub fn sections(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for (k, _) in &self.entries {
+            let s = k.rsplit_once('.').map_or("", |(s, _)| s);
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    /// The keys directly in `section` (not in its sub-sections), last value each, in first-use
+    /// order. [`Config::section`] also lists sub-section keys, with their dotted rest.
+    pub fn keys(&self, section: &str) -> Vec<(&str, &str)> {
+        self.section(section).into_iter().filter(|(k, _)| !k.contains('.')).collect()
+    }
+
+    /// The settings as a file a player can read and edit: one `[section]` per section, the last
+    /// value of each key, sections in first-use order.
+    pub fn to_toml(&self) -> String {
+        let mut out = String::new();
+        for sec in self.sections() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push('[');
+            out.push_str(sec);
+            out.push_str("]\n");
+            for (k, v) in self.keys(sec) {
+                out.push_str(k);
+                out.push_str(" = ");
+                quote(&mut out, v);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     /// Sections other than the known ones, for a warning.
     pub fn unknown_sections(&self) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
@@ -182,19 +229,16 @@ impl Config {
         let mut out = String::new();
         for (k, v) in &self.entries {
             out.push_str(k);
-            out.push_str(" = \"");
-            for c in v.chars() {
-                match c {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\t' => out.push_str("\\t"),
-                    c => out.push(c),
-                }
-            }
-            out.push_str("\"\n");
+            out.push_str(" = ");
+            quote(&mut out, v);
+            out.push('\n');
         }
         out
+    }
+
+    /// How many values it holds (a key given twice counts twice).
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -260,6 +304,22 @@ fn parse_value(v: &str) -> Result<String, &'static str> {
     Ok(bare.to_string())
 }
 
+/// Appends `v` as a double-quoted value this parser reads back.
+fn quote(out: &mut String, v: &str) {
+    out.push('"');
+    for c in v.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 /// `true/false`, `yes/no`, `on/off`, `1/0`.
 pub fn parse_bool(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
@@ -292,6 +352,10 @@ pub struct Settings {
     /// Install signed VIper updates (and updates of mods from the store) before the game starts.
     /// Read by the launcher, not in the game.
     pub update: bool,
+    /// Write the profiler's table to the log this often (ms); 0 = only when the mod asks.
+    pub profile_ms: u64,
+    /// Time every action, timer, event handler and console command in the profiler.
+    pub profile_actions: bool,
 }
 
 impl Default for Settings {
@@ -301,6 +365,8 @@ impl Default for Settings {
             log_file: true,
             model_wait_ms: 5000,
             update: true,
+            profile_ms: 0,
+            profile_actions: false,
         }
     }
 }
@@ -316,6 +382,8 @@ impl Settings {
                 "log_file" => parse_bool(v).map(|b| s.log_file = b).is_some(),
                 "model_wait_ms" => parse_u64(v).filter(|&ms| ms <= 60_000).map(|ms| s.model_wait_ms = ms).is_some(),
                 "update" => parse_bool(v).map(|b| s.update = b).is_some(),
+                "profile_ms" => parse_u64(v).map(|ms| s.profile_ms = ms).is_some(),
+                "profile_actions" => parse_bool(v).map(|b| s.profile_actions = b).is_some(),
                 // Read by the launcher (viper.exe), not in the game: another VIctory build to run with.
                 "runtime" => true,
                 _ => {
@@ -384,6 +452,25 @@ mod tests {
     }
 
     #[test]
+    fn sections_keys_and_write_back() {
+        let (mut c, _) = Config::parse("[mod]\nspeed = 2\n[mod.teleports]\nhome = \"1,2,3\"\nbeach = \"4,5,6\"\n[keys]\nx = F1\n");
+        assert_eq!(c.sections(), vec!["mod", "mod.teleports", "keys"]);
+        assert_eq!(c.keys("mod"), vec![("speed", "2")]);
+        assert_eq!(c.section("mod").len(), 3, "section() includes sub-sections");
+        assert_eq!(c.keys("mod.teleports"), vec![("home", "1,2,3"), ("beach", "4,5,6")]);
+        c.set("mod.teleports.home", "7,8,9");
+        assert!(c.remove("mod.teleports.beach"));
+        assert!(!c.remove("mod.teleports.beach"));
+        let text = c.to_toml();
+        assert!(text.starts_with("[mod]\nspeed = \"2\"\n\n[mod.teleports]\nhome = \"7,8,9\"\n"), "{text}");
+        let (d, p) = Config::parse(&text);
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(d.get("mod.teleports.home"), Some("7,8,9"));
+        assert_eq!(d.get("mod.teleports.beach"), None);
+        assert_eq!(d.get("keys.x"), Some("F1"));
+    }
+
+    #[test]
     fn numbers_and_bools() {
         assert_eq!(parse_u64("0x10"), Some(16));
         assert_eq!(parse_u64("1_000"), Some(1000));
@@ -404,6 +491,8 @@ mod tests {
                 log_file: true,
                 model_wait_ms: 250,
                 update: true,
+                profile_ms: 0,
+                profile_actions: false,
             }
         );
         assert_eq!(bad.len(), 2, "{bad:?}");

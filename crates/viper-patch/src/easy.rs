@@ -82,3 +82,30 @@ pub fn ensure_patched(game: &Path) -> Result<PathBuf, String> {
     std::fs::rename(&tmp, &out).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     Ok(out)
 }
+
+/// For a modded copy started without `viper.exe` (the launcher gate): finds the unmodified game in
+/// the same folder and remakes `running` from it and the mods folder, as [`ensure_patched`] does.
+/// `Ok(false)`: already up to date. Only replaces a file this patcher wrote.
+pub fn refresh_copy(running: &Path) -> Result<bool, String> {
+    let dir = running.parent().unwrap_or(Path::new("."));
+    let game = crate::find::original_in(dir).ok_or_else(|| format!("no unmodified copy of the game in {}", dir.display()))?;
+    let before = std::fs::read(running).ok();
+    if before.as_deref().is_some_and(|b| inspect(b).is_err()) {
+        return Err(format!("{} was not written by VIper", running.display()));
+    }
+    let same_file = |a: &Path, b: &Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+    if same_file(&default_out(&game), running) {
+        ensure_patched(&game)?;
+    } else {
+        let mods = crate::mods::to_link(dir)?;
+        let inputs: Vec<_> = mods.iter().map(crate::mods::ModFile::input).collect();
+        let exe = std::fs::read(&game).map_err(|e| format!("cannot read {}: {e}", game.display()))?;
+        let (bytes, _) = patch_mods(&exe, &inputs, &SUPPORTED).map_err(|e| format!("{}: {e}", game.display()))?;
+        if before.as_deref() != Some(&bytes[..]) {
+            let tmp = running.with_extension("viper.tmp");
+            std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, running).map_err(|e| format!("cannot write {}: {e}", running.display()))?;
+        }
+    }
+    Ok(std::fs::read(running).ok() != before)
+}

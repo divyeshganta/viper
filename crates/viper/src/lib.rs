@@ -37,22 +37,80 @@
 
 extern crate alloc;
 
+pub mod appearance;
+pub mod audio;
+pub mod camera;
 pub mod catalog;
-pub mod menu;
+pub mod commands;
+pub mod console;
+pub mod controls;
+mod cutscene;
+mod entity;
 mod error;
+pub mod events;
+pub mod files;
+pub mod fire;
 mod game;
+mod groups;
+mod hud;
 mod ids;
+pub mod interior;
+pub mod items;
+pub mod menu;
+pub mod ped_state;
+mod player_ped;
+pub mod query;
+pub mod profile;
+mod particles;
+mod prompt;
 mod registry;
 mod runtime;
+pub mod scaleform;
+pub mod schedule;
+pub mod scripts;
+pub mod stats;
+pub mod storage;
+pub mod story;
+mod tasks;
+pub mod textures;
+mod spawn;
+mod streaming;
+mod vehicle_style;
+mod vehicles;
+pub mod weapons;
+pub mod world;
 
+pub use camera::{Camera, CameraView, Ease};
 pub use catalog::{VehicleModel, WeaponModel};
-pub use menu::{Menu, MenuHandler, Page, Row};
+pub use cutscene::Cutscene;
+pub use entity::{Entity, EntityKind, Object, PoolStats, ScriptHandle};
+pub use vehicle_style::{VehicleCustomItem, VehiclePart, Wheel};
 pub use error::{Error, Result};
+pub use particles::{EffectOptions, LoopedEffect, ParticleEffect};
+pub use events::{Args, GameEvent, ModEvent, RemovedEntity, Value, Zone};
+pub use files::{DataFile, DataFileKind};
+pub use fire::Fire;
 pub use game::{Game, Ped, Player, Vehicle};
+pub use hud::{Blip, BlipInfo, BlipType, Subtitle};
 pub use ids::{vehicle, Model, Weapon};
-pub use registry::Mod;
+pub use interior::Interior;
+pub use items::{Item, ItemInfo};
+pub use menu::{Menu, MenuHandler, Page, Row};
+pub use ped_state::{DamageType, DeathState};
+pub use registry::{Mod, ModInfo};
+pub use scaleform::{GameMovie, Movie, MovieArg, MovieValue};
+pub use schedule::{Flow, Sequence, TaskId};
+pub use scripts::Script;
+pub use groups::{Formation, Relationship, RelationshipGroup, Squad};
+pub use tasks::{DrivingStyle, Gait, Task, TaskKind, TaskSequence, TaskStatus};
+pub use streaming::{Asset, AssetKind};
+pub use storage::{Settings, Store};
+pub use story::{CriminalStatus, RelationshipLevel};
+pub use vehicles::{Door, Seat};
+pub use viper_rt::hash;
 pub use viper_rt::keys::{Chord, Key};
-pub use viper_rt::math::Vec3;
+pub use viper_rt::math::{Rotation, Vec3};
+pub use world::{weather, Date, WeatherState};
 
 /// Writes a line to `viper.log` (`format!` syntax).
 #[macro_export]
@@ -63,7 +121,7 @@ macro_rules! log {
 /// Not public API: what `register!` expands to needs these.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::runtime::dispatch;
+    pub use crate::runtime::{dispatch, gate, queue_action};
     pub use viper_rt as rt;
 
     pub fn on_panic(info: &core::panic::PanicInfo) -> ! {
@@ -141,6 +199,26 @@ macro_rules! register {
             link = sym VIPER_LINK,
             resume = const $crate::__private::rt::layout::link_offsets::HOOK_RESUME,
         );
+
+        /// The launcher gate: the patcher has the game's entry point call it once (see
+        /// `viper_rt::sys::gate`).
+        #[unsafe(no_mangle)]
+        pub extern "C" fn viper_gate() {
+            // SAFETY: our own link block.
+            unsafe { $crate::__private::gate(::core::ptr::addr_of!(VIPER_LINK)) }
+        }
+
+        /// Runs one of this mod's actions by name, as if its hotkey had been pressed: tools that
+        /// drive a mod (a console, a test harness, a host that loads mods while the game runs)
+        /// call it. See `viper::__private::queue_action` for the result.
+        ///
+        /// # Safety
+        /// `name` must point at `len` readable bytes.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn viper_queue_action(name: *const u8, len: usize) -> i32 {
+            // SAFETY: the caller's promise.
+            $crate::__private::queue_action(unsafe { ::core::slice::from_raw_parts(name, len) })
+        }
 
         // Stack probe for frames over a page (the MSVC `__chkstk` contract: probe `rax` bytes below
         // the caller's stack pointer, preserve every register).

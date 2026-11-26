@@ -18,22 +18,47 @@ pub(crate) struct Action {
     pub(crate) run: ActionFn,
 }
 
+/// What a mod says about itself: shown in the log when it starts, readable with
+/// [`Game::mod_info`](crate::Game::mod_info). Name and version come from the mod's `Cargo.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModInfo {
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    /// Where players get help or updates.
+    pub url: String,
+}
+
+pub(crate) type StartFn = Box<dyn FnMut(&Game<'_>) -> Result<()>>;
+
 /// The registration handle `viper::register!` passes to the mod.
 pub struct Mod {
+    pub(crate) info: ModInfo,
+    /// Run once, when the player is first in the game.
+    pub(crate) on_start: Vec<StartFn>,
     pub(crate) actions: Vec<Action>,
     /// The mod's menu: the index of its open/close action, and the handler.
     pub(crate) menu: Option<(usize, Box<dyn MenuHandler>)>,
     config: Config,
     pub(crate) problems: Vec<String>,
+    pub(crate) handlers: crate::events::Handlers,
+    pub(crate) exports: Vec<crate::events::Export>,
+    pub(crate) zones: Vec<(String, crate::events::Zone)>,
 }
 
 impl Mod {
     pub(crate) fn new(config: Config) -> Self {
         Self {
+            info: ModInfo::default(),
+            on_start: Vec::new(),
             actions: Vec::new(),
             menu: None,
             config,
             problems: Vec::new(),
+            handlers: Default::default(),
+            exports: Vec::new(),
+            zones: Vec::new(),
         }
     }
 
@@ -93,6 +118,35 @@ impl Mod {
                 run,
             });
         }
+        self
+    }
+
+    /// The mod's author, for the log and [`ModInfo`].
+    pub fn author(&mut self, author: &str) -> &mut Self {
+        self.info.author = author.to_string();
+        self
+    }
+
+    /// A one-line description of the mod.
+    pub fn description(&mut self, text: &str) -> &mut Self {
+        self.info.description = text.to_string();
+        self
+    }
+
+    /// Where players get help or updates.
+    pub fn url(&mut self, url: &str) -> &mut Self {
+        self.info.url = url.to_string();
+        self
+    }
+
+    /// Runs `f` once, on the first hook call where the player is in the game (after loading). Use
+    /// it to set things up or start timers ([`Game::every`](crate::Game::every)). VIper has no
+    /// unload: a mod lives as long as the game process.
+    pub fn on_start<F>(&mut self, f: F) -> &mut Self
+    where
+        F: FnMut(&Game<'_>) -> Result<()> + 'static,
+    {
+        self.on_start.push(Box::new(f));
         self
     }
 
@@ -225,6 +279,17 @@ mod tests {
             .action("ok_1", Key::F7, |_| Ok(()));
         assert_eq!(m.actions.len(), 1);
         assert_eq!(m.problems.len(), 2);
+    }
+
+    #[test]
+    fn metadata_and_start_hooks() {
+        let mut m = with_config("");
+        m.author("someone").description("does things").url("https://example.org").on_start(|_| Ok(()));
+        assert_eq!(m.info.author, "someone");
+        assert_eq!(m.info.description, "does things");
+        assert_eq!(m.info.url, "https://example.org");
+        assert_eq!(m.on_start.len(), 1);
+        assert!(m.problems.is_empty());
     }
 
     #[test]

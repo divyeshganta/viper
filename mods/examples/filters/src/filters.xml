@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<timecycle_modifier_data version="1.000000">
+  <modifier
+    name="viper_filters_noir"
+    description=""
+    groupApplyTag="animpostfx"
+    localApplyIndex="0"
+    userFlags="0"
+  >
+    <postfx_desaturation>1.000000 0.000000</postfx_desaturation>
+    <postfx_local_exposure_dt_contrast>1.500000 0.000000</postfx_local_exposure_dt_contrast>
+  </modifier>
+  <modifier
+    name="viper_filters_dusk"
+    description=""
+    groupApplyTag="animpostfx"
+    localApplyIndex="0"
+    userFlags="0"
+  >
+    <postfx_desaturation>0.400000 0.000000</postfx_desaturation>
+    <postfx_exposure>-0.750000 0.000000</postfx_exposure>
+  </modifier>
+</timecycle_modifier_data>

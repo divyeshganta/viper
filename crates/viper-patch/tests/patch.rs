@@ -4,7 +4,7 @@
 
 use viper_layout::{link_offsets as lo, Build, Hook, HookKind, Link, Site, IMPORTS, IMPORT_COUNT, LINK_MAGIC, SECTION_NAME};
 use viper_patch::pe::{self, dir, u32_at, u64_at, Pe};
-use viper_patch::{check_game, config_text, inspect, patch};
+use viper_patch::{check_game, config_text, inspect, patch, patch_mods, ModInput, GATE_STUB_LEN};
 use viper_rt::config::Config;
 
 const GAME_BASE: u64 = 0x1_4000_0000;
@@ -247,17 +247,27 @@ fn link_bytes() -> Vec<u8> {
 }
 
 fn fake_mod(with_entry: bool) -> Vec<u8> {
+    fake_mod_with(with_entry, false)
+}
+
+/// The fake mod's launcher gate (`viper_gate`), when it has one.
+const MOD_GATE: u32 = 0x1020;
+
+fn fake_mod_with(with_entry: bool, gate: bool) -> Vec<u8> {
     let mut text = vec![0xCCu8; 0x40];
     text[0x10] = 0xC3;
     let mut data = link_bytes();
     data.extend_from_slice(&(MOD_BASE + MOD_HOOK as u64).to_le_bytes());
 
     let mut rdata = Vec::new();
-    let names = [("VIPER_LINK", MOD_LINK), ("viper_input_hook", MOD_HOOK)];
+    let mut names = vec![("VIPER_LINK", MOD_LINK), ("viper_input_hook", MOD_HOOK)];
+    if gate {
+        names.push(("viper_gate", MOD_GATE));
+    }
     let edir = 0x4000u32;
     rdata.resize(40, 0);
     let funcs = edir + rdata.len() as u32;
-    for (_, r) in names {
+    for &(_, r) in &names {
         rdata.extend_from_slice(&r.to_le_bytes());
     }
     let name_ptrs = edir + rdata.len() as u32;
@@ -438,6 +448,41 @@ fn patches_the_fake_game() {
 }
 
 #[test]
+fn the_entry_point_runs_the_first_gate() {
+    let exe = fake_game();
+    let entry = Pe::parse(&exe).unwrap().entry;
+    let build = fake_build(hook_site());
+    let mods = [
+        ModInput { name: "a".into(), dll: &fake_mod(false), config: String::new() },
+        ModInput { name: "b".into(), dll: &fake_mod_with(false, true), config: String::new() },
+    ];
+    let (out, r) = patch_mods(&exe, &mods, &build).unwrap();
+    let g = r.gate.expect("a gate stub");
+    let pe = Pe::parse(&out).unwrap();
+    assert_eq!(pe.entry, g.rva, "the entry point is the stub");
+    assert_eq!(g.entry, entry);
+    assert_eq!(g.gate, r.mods[1].rva + MOD_GATE, "the second mod's gate (the first has none)");
+    let b = pe.bytes(&out, g.rva, GATE_STUB_LEN as usize).unwrap();
+    assert_eq!(&b[..7], &[0x51, 0x52, 0x48, 0x83, 0xEC, 0x28, 0xE8]);
+    assert_eq!((g.rva as i64 + 11 + i32::from_le_bytes(b[7..11].try_into().unwrap()) as i64) as u32, g.gate);
+    assert_eq!(&b[11..18], &[0x48, 0x83, 0xC4, 0x28, 0x5A, 0x59, 0xE9]);
+    assert_eq!((g.rva as i64 + 22 + i32::from_le_bytes(b[18..22].try_into().unwrap()) as i64) as u32, entry);
+    // The stub has unwind data, last in the (sorted) exception table.
+    let (prva, psize) = pe.dir(&out, dir::EXCEPTION).unwrap();
+    let pd = pe.bytes(&out, prva, psize as usize).unwrap();
+    let last = psize as usize - 12;
+    assert_eq!(u32_at(pd, last).unwrap(), g.rva);
+    assert_eq!(u32_at(pd, last + 4).unwrap(), g.rva + GATE_STUB_LEN);
+    let u = pe.bytes(&out, u32_at(pd, last + 8).unwrap(), 4).unwrap();
+    assert_eq!(u, &[1, 6, 3, 0]);
+
+    // Without a gate in any mod, the entry point stays.
+    let (out, r) = patch(&exe, &fake_mod(false), "", &build).unwrap();
+    assert!(r.gate.is_none());
+    assert_eq!(Pe::parse(&out).unwrap().entry, entry);
+}
+
+#[test]
 fn detours_a_function_prologue_through_a_trampoline() {
     let exe = fake_game();
     let (out, r) = patch(&exe, &fake_mod(false), "", &fake_build(prologue_hook())).unwrap();
@@ -551,6 +596,8 @@ fn supported_build_matches_your_game() {
     let build = &viper_layout::game::SUPPORTED;
     let pe = check_game(&exe, build).expect("the supported build's signatures match");
     viper_patch::resolve_imports(&pe, &exe).expect("every borrowed import is there");
+    let wrong = viper_layout::ImportSlot { dll: "api-ms-win-core-file-l1-1-0.dll", name: "DeleteFileW", rva: viper_layout::game::OPTIONAL_IMPORTS[0].rva };
+    assert!(viper_patch::check_optional_imports(&pe, &exe, &[wrong]).is_err(), "a slot naming another import is refused");
     assert_eq!(pe::checksum(&exe, pe.opt + 64), u32_at(&exe, pe.opt + 64).unwrap());
     let (out, r) = patch(&exe, &fake_mod(false), "", build).expect("patches");
     let t = r.trampoline.expect("the cheat-input handler is detoured through a trampoline");

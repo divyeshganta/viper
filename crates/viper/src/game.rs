@@ -15,10 +15,15 @@ use viper_rt::engine::{self, Pool, VehicleParams};
 use viper_rt::layout::game::{archetype, damage, vehicle_params, SEAT_DRIVER, WANTED_MAX_LEVEL as MAX_WANTED_LEVEL};
 use viper_rt::math::{self, Vec3};
 
+use crate::entity::{Entity, EntityKind};
 use crate::{Error, Model, Result, Weapon};
 
+/// How long a newly spawned vehicle waits for its physics instance before giving up.
+const VEHICLE_PHYSICS_WAIT_MS: u64 = 5000;
 /// How long a given weapon may take to appear in the inventory before the draw is abandoned.
 const ARM_TIMEOUT_MS: u64 = 6000;
+/// The time between the steps of unloading a movie (the game may still draw it for a frame or two).
+const MOVIE_RELEASE_STEP_MS: u64 = 1000;
 /// How often invincibility is checked and re-applied if the game changed it.
 const INVINCIBLE_CHECK_MS: u64 = 1000;
 const NO_DAMAGE: [f32; damage::TYPES] = [0.0; damage::TYPES];
@@ -27,11 +32,44 @@ const NO_DAMAGE: [f32; damage::TYPES] = [0.0; damage::TYPES];
 #[derive(Default)]
 pub(crate) struct State {
     vehicle_params: Vec<(Box<VehicleParams>, u64)>,
+    pending_vehicle_physics: Vec<PendingVehiclePhysics>,
     arming: Vec<Arming>,
     invincible: Option<Invincible>,
     abilities: Abilities,
     world: World,
     teleport: Option<Teleport>,
+    pub(crate) scheduler: crate::schedule::Scheduler,
+    /// The command handlers found in the running game, `(hash, rva)` by hash; built on first use.
+    pub(crate) command_index: Option<Vec<(u64, u32)>>,
+    /// This mod's metadata.
+    pub(crate) info: crate::registry::ModInfo,
+    pub(crate) models: crate::streaming::Models,
+    following: Vec<Follow>,
+    /// Movies being unloaded, a step about every second (see `viper_rt::ui::Release`).
+    pub(crate) releasing: Vec<(viper_rt::ui::Release, u64)>,
+    /// Labels whose text a mod replaced, with the room the original text had.
+    text_room: Vec<(u32, usize)>,
+    /// Player model changes: the player's own ped, and the ped VIper made the player.
+    pub(crate) player_swap: crate::player_ped::Swap,
+    pub(crate) storage: crate::storage::Storage,
+    pub(crate) profiler: crate::profile::Profiler,
+    pub(crate) events: crate::events::EventState,
+    /// Runtime texture requests and the image files the game may still read for them.
+    pub(crate) textures: Vec<(i32, Vec<u8>)>,
+    /// Images on screen: `(id, img:// path, where)`.
+    pub(crate) images: Vec<(u32, alloc::string::String, crate::textures::ImageRect)>,
+    /// A text prompt asked for ([`Game::ask_text`]), and whether one is on screen.
+    pub(crate) prompt_request: Option<crate::prompt::Request>,
+    pub(crate) prompt_open: bool,
+    pub(crate) prompt_cancel: bool,
+}
+
+/// A point blip kept on an entity: moved to it on every hook call.
+pub(crate) struct Follow {
+    pub(crate) blip: u32,
+    pub(crate) ent: usize,
+    pub(crate) slot: u32,
+    pub(crate) pool: Pool,
 }
 
 /// World settings a mod holds: missions and other game systems reset them, so they are re-applied.
@@ -106,7 +144,12 @@ impl Invincible {
         // Already all zero (e.g. switched on twice): restoring that would keep it on.
         let saved = if saved == NO_DAMAGE { [1.0; damage::TYPES] } else { saved };
         engine::set_damage_multipliers(ped, &NO_DAMAGE);
-        Self { ped, slot, saved, checked: now }
+        Self {
+            ped,
+            slot,
+            saved,
+            checked: now,
+        }
     }
 }
 
@@ -117,13 +160,37 @@ struct Arming {
     since: u64,
 }
 
+/// A spawned vehicle waiting for the world entity manager to attach its physics instance so VIper
+/// can insert it into the world scene and wake its physics body.
+struct PendingVehiclePhysics {
+    veh: usize,
+    slot: u32,
+    since: u64,
+}
+
 impl State {
+    pub(crate) fn with_model_wait(ms: u64) -> Self {
+        let mut s = Self::default();
+        s.scheduler.model_wait_ms = ms;
+        s
+    }
+
     /// Advances pending work. Called by the runtime on every hook call.
     pub(crate) fn service(&mut self, now: u64) {
         self.keep_invincible(now);
         self.keep_abilities(now);
         self.keep_world(now);
         self.finish_teleport(now);
+        self.models.service(now);
+        self.move_following();
+        self.releasing.retain_mut(|(r, next)| {
+            if now < *next {
+                return true;
+            }
+            *next = now + MOVIE_RELEASE_STEP_MS;
+            !r.step()
+        });
+        self.storage.service(now);
         while let Some(i) = self
             .vehicle_params
             .iter()
@@ -132,6 +199,18 @@ impl State {
             let (p, _) = self.vehicle_params.swap_remove(i);
             p.cleanup();
         }
+        self.pending_vehicle_physics.retain(|p| {
+            if Pool::Vehicles.slot_of(p.veh) != Some(p.slot) {
+                return false;
+            }
+            // SAFETY: the slot check above proves the vehicle is still the same live vehicle.
+            unsafe {
+                if engine::add_entity_to_world_and_wake(p.veh) {
+                    return false;
+                }
+            }
+            now.saturating_sub(p.since) < VEHICLE_PHYSICS_WAIT_MS
+        });
         self.arming.retain(|a| {
             if Pool::Peds.slot_of(a.ped) != Some(a.slot) {
                 return false;
@@ -183,6 +262,19 @@ impl State {
         }
     }
 
+    /// Moves the blips kept on entities to them; drops those whose blip or entity is gone (a
+    /// gone entity's blip stays where it was last seen).
+    fn move_following(&mut self) {
+        self.following.retain(|f| {
+            if f.pool.slot_of(f.ent) != Some(f.slot) {
+                return false;
+            }
+            // SAFETY: the slot check above proves the entity is still the same live entity.
+            let at = unsafe { engine::position(f.ent) };
+            engine::gameui::move_point_blip(f.blip, at)
+        });
+    }
+
     /// Puts a teleported player on the ground once its collision has loaded.
     fn finish_teleport(&mut self, now: u64) {
         let Some(t) = &self.teleport else { return };
@@ -191,6 +283,8 @@ impl State {
             return;
         }
         let probe = Vec3::new(t.x, t.y, t.high + 50.0);
+        // Ask for the collision under the destination while waiting for it.
+        engine::request_collision_at(Vec3::new(t.x, t.y, t.high));
         if let Some(z) = engine::ground_z(probe) {
             // SAFETY: the slot check above proved the ped is live.
             unsafe { engine::set_ped_position(t.ped, Vec3::new(t.x, t.y, z + 1.0), true) };
@@ -242,18 +336,62 @@ impl State {
 /// Proof that code runs inside an action, inside the hook, on VIper's home thread. Not `Send`, not `Sync`, and
 /// only the runtime creates one.
 pub struct Game<'r> {
-    state: &'r RefCell<State>,
-    now: u64,
+    pub(crate) state: &'r RefCell<State>,
+    pub(crate) now: u64,
     _main_thread: PhantomData<*const ()>,
 }
 
 impl<'r> Game<'r> {
+    /// Keeps a point blip on an entity until either is gone.
+    pub(crate) fn follow(&self, f: Follow) {
+        let mut s = self.state.borrow_mut();
+        s.following.retain(|x| x.blip != f.blip);
+        s.following.push(f);
+    }
+
+    /// The room a replaced label's text had (0 if it wasn't replaced).
+    pub(crate) fn text_room(&self, label: u32) -> usize {
+        self.state.borrow().text_room.iter().find(|x| x.0 == label).map_or(0, |x| x.1)
+    }
+
+    pub(crate) fn set_text_room(&self, label: u32, room: usize) {
+        let mut s = self.state.borrow_mut();
+        match s.text_room.iter_mut().find(|x| x.0 == label) {
+            Some(x) => x.1 = x.1.max(room),
+            None => s.text_room.push((label, room)),
+        }
+    }
+
+    /// Finishes unloading a movie over the next hook calls.
+    pub(crate) fn defer_release(&self, r: viper_rt::ui::Release) {
+        self.state.borrow_mut().releasing.push((r, self.now + MOVIE_RELEASE_STEP_MS));
+    }
+
+    /// Stops moving a blip.
+    pub(crate) fn unfollow(&self, blip: u32) {
+        self.state.borrow_mut().following.retain(|x| x.blip != blip);
+    }
+
     pub(crate) fn new(state: &'r RefCell<State>, now: u64) -> Self {
         Self {
             state,
             now,
             _main_thread: PhantomData,
         }
+    }
+
+    /// The time this call started, in milliseconds (a monotonic clock; the scheduler's clock).
+    pub fn now_ms(&self) -> u64 {
+        self.now
+    }
+
+    /// This mod's metadata ([`Mod::author`](crate::Mod::author) and the rest).
+    pub fn mod_info(&self) -> crate::ModInfo {
+        self.state.borrow().info.clone()
+    }
+
+    pub(crate) fn state(&self) -> &'r RefCell<State> {
+        self.state
     }
 
     /// Shows a short message on screen, the way the game shows its own hints; it stays up for a
@@ -377,10 +515,9 @@ impl<'r> Game<'r> {
 
     /// Spawns a vehicle of a loaded vehicle model at `at`, facing `heading` (radians), and returns it.
     ///
-    /// If the model isn't streamed in this returns [`Error::ModelStreaming`]; returned from an
-    /// action, that makes VIper retry the action until the model is in or `viper.model_wait_ms`
-    /// has passed. Models of vehicles around the player are always loaded. For any other model,
-    /// [`Game::spawn_vehicle_cheat`] loads it itself.
+    /// If the model isn't in memory VIper requests it and returns [`Error::ModelStreaming`];
+    /// returned from an action, that makes VIper retry the action until the model is in or
+    /// `viper.model_wait_ms` has passed.
     pub fn spawn_vehicle(&self, model: Model, at: Vec3, heading: f32) -> Result<Vehicle<'_>> {
         if !at.is_finite() || !heading.is_finite() {
             return Err(Error::InvalidArgument("position and heading must be finite"));
@@ -389,14 +526,19 @@ impl<'r> Game<'r> {
         if info.kind != archetype::TYPE_VEHICLE {
             return Err(Error::WrongModelKind);
         }
-        if !engine::model_loaded(info.id) {
-            return Err(Error::ModelStreaming);
-        }
-        let (ptr, params) = engine::create_vehicle(info.id, at, heading).ok_or(Error::Refused("vehicle creation"))?;
+        self.ensure_loaded(model, info)?;
+        let created = engine::create_vehicle(info.id, at, heading);
+        self.spawned(model);
+        let (ptr, params) = created.ok_or(Error::Refused("vehicle creation"))?;
         if let Some(p) = params {
             self.state.borrow_mut().vehicle_params.push((p, self.now));
         }
         let v = Vehicle::from_ptr(ptr).ok_or(Error::Refused("vehicle creation"))?;
+        self.state.borrow_mut().pending_vehicle_physics.push(PendingVehiclePhysics {
+            veh: ptr,
+            slot: v.slot(),
+            since: self.now,
+        });
         crate::log!("spawned {model} at ({:.1}, {:.1}, {:.1})", at.x, at.y, at.z);
         Ok(v)
     }
@@ -458,24 +600,43 @@ impl<'r> Game<'r> {
     }
 }
 
-/// A ped (person) in the world.
+/// A ped (person) in the world. Derefs to [`Entity`] for what every entity has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ped<'g> {
-    ptr: usize,
-    slot: u32,
-    _game: PhantomData<&'g ()>,
+    pub(crate) ptr: usize,
+    pub(crate) slot: u32,
+    ent: Entity<'g>,
 }
 
-impl Ped<'_> {
-    fn from_ptr(ptr: usize) -> Option<Self> {
+impl<'g> Deref for Ped<'g> {
+    type Target = Entity<'g>;
+    fn deref(&self) -> &Entity<'g> {
+        &self.ent
+    }
+}
+
+impl<'g> Ped<'g> {
+    pub(crate) fn from_ptr(ptr: usize) -> Option<Self> {
         if ptr == 0 {
             return None;
         }
-        Pool::Peds.slot_of(ptr).map(|slot| Self {
-            ptr,
-            slot,
-            _game: PhantomData,
-        })
+        Pool::Peds
+            .slot_of(ptr)
+            .map(|slot| Self::from_entity(Entity::known(ptr, slot, EntityKind::Ped)))
+    }
+
+    /// A ped from an entity known to be one.
+    pub(crate) fn from_entity(ent: Entity<'g>) -> Self {
+        Self {
+            ptr: ent.address(),
+            slot: ent.slot(),
+            ent,
+        }
+    }
+
+    /// The ped as a plain entity.
+    pub fn entity(&self) -> Entity<'g> {
+        self.ent
     }
 
     /// Whether the ped still exists.
@@ -483,7 +644,7 @@ impl Ped<'_> {
         Pool::Peds.slot_of(self.ptr) == Some(self.slot)
     }
 
-    fn live(&self) -> Result<usize> {
+    pub(crate) fn live(&self) -> Result<usize> {
         if self.is_alive() {
             Ok(self.ptr)
         } else {
@@ -555,6 +716,30 @@ impl core::fmt::Debug for Player<'_> {
     }
 }
 
+impl Game<'_> {
+    /// Gives any ped (a companion, a spawned guard) a weapon with `ammo` rounds and has it draw
+    /// it, as [`Player::give_weapon`] does for the player.
+    pub fn give_weapon(&self, ped: &Ped<'_>, weapon: Weapon, ammo: u32) -> Result<()> {
+        if !engine::weapon_exists(weapon.hash()) {
+            return Err(Error::UnknownWeapon);
+        }
+        let p = ped.live()?;
+        // SAFETY: `live` checked the ped.
+        unsafe {
+            let inv = engine::inventory(p);
+            if inv == 0 {
+                return Err(Error::NoInventory);
+            }
+            let had = engine::find_item(inv, weapon.hash()) != 0;
+            if !engine::add_weapon_item(inv, weapon.hash(), ammo) && !had {
+                return Err(Error::Refused("the inventory did not take the weapon"));
+            }
+        }
+        self.state.borrow_mut().arming.push(Arming { ped: p, slot: ped.slot, weapon, since: self.now });
+        Ok(())
+    }
+}
+
 impl Player<'_> {
     /// Gives the player a weapon with `ammo` rounds and draws it.
     ///
@@ -611,9 +796,7 @@ impl Player<'_> {
             match (on, state.invincible.take()) {
                 (true, Some(inv)) if (inv.ped, inv.slot) == (ped, self.slot) => state.invincible = Some(inv),
                 (true, _) => state.invincible = Some(Invincible::apply(ped, self.slot, self.now)),
-                (false, Some(inv)) if (inv.ped, inv.slot) == (ped, self.slot) => {
-                    engine::set_damage_multipliers(ped, &inv.saved)
-                }
+                (false, Some(inv)) if (inv.ped, inv.slot) == (ped, self.slot) => engine::set_damage_multipliers(ped, &inv.saved),
                 (false, _) => {
                     if engine::damage_multipliers(ped) == Some(NO_DAMAGE) {
                         engine::set_damage_multipliers(ped, &[1.0; damage::TYPES]);
@@ -622,16 +805,6 @@ impl Player<'_> {
             }
         }
         Ok(())
-    }
-
-    /// Whether the player has `weapon`.
-    pub fn has_weapon(&self, weapon: Weapon) -> Result<bool> {
-        let ped = self.live()?;
-        // SAFETY: `live` checked the ped.
-        unsafe {
-            let inv = engine::inventory(ped);
-            Ok(inv != 0 && engine::find_item(inv, weapon.hash()) != 0)
-        }
     }
 
     /// Whether the player can take `weapon` now: it can be carried, fits the player's slots, and
@@ -654,7 +827,14 @@ impl Player<'_> {
         let high = engine::terrain_height(x, y).map_or(1000.0, |h| h + 10.0);
         // SAFETY: `live` checked the ped.
         unsafe { engine::set_ped_position(ped, Vec3::new(x, y, high), true) };
-        self.state.borrow_mut().teleport = Some(Teleport { ped, slot: self.slot, x, y, high, since: self.now });
+        self.state.borrow_mut().teleport = Some(Teleport {
+            ped,
+            slot: self.slot,
+            x,
+            y,
+            high,
+            since: self.now,
+        });
         crate::log!("teleport: to the waypoint at ({x:.1}, {y:.1}), waiting at height {high:.1}");
         Ok(())
     }
@@ -796,24 +976,43 @@ impl Player<'_> {
     }
 }
 
-/// A vehicle in the world.
+/// A vehicle in the world. Derefs to [`Entity`] for what every entity has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vehicle<'g> {
     ptr: usize,
-    slot: u32,
-    _game: PhantomData<&'g ()>,
+    pub(crate) slot: u32,
+    ent: Entity<'g>,
 }
 
-impl Vehicle<'_> {
-    fn from_ptr(ptr: usize) -> Option<Self> {
+impl<'g> Deref for Vehicle<'g> {
+    type Target = Entity<'g>;
+    fn deref(&self) -> &Entity<'g> {
+        &self.ent
+    }
+}
+
+impl<'g> Vehicle<'g> {
+    pub(crate) fn from_ptr(ptr: usize) -> Option<Self> {
         if ptr == 0 {
             return None;
         }
-        Pool::Vehicles.slot_of(ptr).map(|slot| Self {
-            ptr,
-            slot,
-            _game: PhantomData,
-        })
+        Pool::Vehicles
+            .slot_of(ptr)
+            .map(|slot| Self::from_entity(Entity::known(ptr, slot, EntityKind::Vehicle)))
+    }
+
+    /// A vehicle from an entity known to be one.
+    pub(crate) fn from_entity(ent: Entity<'g>) -> Self {
+        Self {
+            ptr: ent.address(),
+            slot: ent.slot(),
+            ent,
+        }
+    }
+
+    /// The vehicle as a plain entity.
+    pub fn entity(&self) -> Entity<'g> {
+        self.ent
     }
 
     /// Whether the vehicle still exists.
@@ -821,7 +1020,7 @@ impl Vehicle<'_> {
         Pool::Vehicles.slot_of(self.ptr) == Some(self.slot)
     }
 
-    fn live(&self) -> Result<usize> {
+    pub(crate) fn live(&self) -> Result<usize> {
         if self.is_alive() {
             Ok(self.ptr)
         } else {

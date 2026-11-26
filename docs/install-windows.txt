@@ -23,6 +23,8 @@ LEGAL NOTICE
 
    F4  trainer menu         F5  spawn vehicle     F6  give weapons
    F7  clear wanted level   F8  never wanted      F9  invincible
+   F10 spawn a companion    F11 place a prop      F12 entity inspector (to viper.log)
+   Shift+F12 what am I looking at (shows what lies straight ahead)
 
    Without mods: viper.exe --no-mods (e.g. a shortcut with that added to its target).
 

@@ -28,6 +28,14 @@ pub const ABI_VERSION: u32 = 2;
 pub const LINK_EXPORT: &str = "VIPER_LINK";
 /// Export name of the hook entry the patcher points [`game::Build::input_dispatch`] at.
 pub const HOOK_EXPORT: &str = "viper_input_hook";
+/// Export name of the launcher gate (optional: mods built before it existed lack it). When a mod
+/// has it, the patcher points the game's entry point at a stub that calls the first such mod's
+/// gate once, then continues at the original entry. `extern "C" fn()`; see `viper_rt::sys::gate`.
+pub const GATE_EXPORT: &str = "viper_gate";
+/// Export name of the function that runs one of a mod's actions by name (optional: mods built
+/// before it existed lack it). `extern "C" fn(name: *const u8, len: usize) -> i32`, see
+/// `viper::__private::queue_action` for the result codes.
+pub const ACTION_EXPORT: &str = "viper_queue_action";
 /// Room for the embedded config text (UTF-8, NUL-padded).
 pub const CONFIG_SIZE: usize = 4096;
 /// Name of the section the patcher adds to the game executable.
@@ -161,6 +169,19 @@ imports! {
     GET_MODULE_FILE_NAME_W = "api-ms-win-core-libraryloader-l1-2-0.dll" ! "GetModuleFileNameW",
 }
 
+/// One of the game's imports the runtime may use that is not in [`IMPORTS`] (so not in the link
+/// block): its import-address-table slot in a given build. The runtime reads the function from
+/// the slot at run time; the patcher checks the slot is `dll!name` in the executable's import
+/// table. Features built on one stay unavailable on a build that has no slot for it, and adding
+/// one needs no new link ABI. (The import directory's name tables can't be read at run time: the
+/// way the game is loaded doesn't keep them intact.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportSlot {
+    pub dll: &'static str,
+    pub name: &'static str,
+    pub rva: u32,
+}
+
 /// A game address with the bytes that must be there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Site {
@@ -180,6 +201,31 @@ impl Site {
     /// Whether the site has an address and a signature.
     pub const fn is_known(&self) -> bool {
         self.rva != 0 && !self.bytes.is_empty()
+    }
+}
+
+/// One of the game's script command handlers, as VIper calls it (see `viper_rt::command`).
+///
+/// Every handler takes one argument, the call context, and starts by checking the context's
+/// argument count: when it is negative the handler stores its own 64-bit command hash through the
+/// argument pointer (and then runs the command anyway). [`Command::handler`] pins the handler's
+/// first bytes, [`Command::id`] the `movabs rcx, <hash>` of that store, so the patcher proves each
+/// handler is the command VIper means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub name: &'static str,
+    /// The command hash the handler identifies itself with.
+    pub hash: u64,
+    pub handler: Site,
+    /// `48 b9 <hash, little-endian>`, inside the handler.
+    pub id: Site,
+}
+
+impl Command {
+    /// Whether [`Command::id`] holds `movabs rcx, hash` for this command's hash.
+    pub fn id_matches_hash(&self) -> bool {
+        let b = self.id.bytes;
+        b.len() == 10 && b[0] == 0x48 && b[1] == 0xb9 && b[2..] == self.hash.to_le_bytes()
     }
 }
 
@@ -488,6 +534,23 @@ mod tests {
     }
 
     #[test]
+    fn commands_are_pinned_and_self_identify() {
+        let b = &game::SUPPORTED;
+        for (i, c) in game::COMMANDS.iter().enumerate() {
+            assert!(!game::COMMANDS[i + 1..].iter().any(|d| d.hash == c.hash), "{} listed twice", c.name);
+            assert!(c.id_matches_hash(), "{}: the id site is not `movabs rcx, hash`", c.name);
+            let h = c.handler.bytes;
+            assert!(h.windows(4).any(|w| w == [0x83, 0x79, 0x10, 0x00]), "{}: no argument-count check", c.name);
+            assert!(c.id.rva > c.handler.rva && c.id.rva - c.handler.rva < 0x200, "{}: id outside the handler", c.name);
+            for s in [&c.handler, &c.id] {
+                assert!(b.sites.contains(s), "{} is not verified by the patcher", s.name);
+            }
+        }
+        let wrong = Command { hash: 1, ..game::GET_GAME_TIMER };
+        assert!(!wrong.id_matches_hash());
+    }
+
+    #[test]
     fn supported_build_is_consistent() {
         let b = &game::SUPPORTED;
         for (i, s) in b.sites.iter().enumerate() {
@@ -503,5 +566,33 @@ mod tests {
         assert_eq!(&b.input_dispatch.site.bytes[..7], &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30]);
         assert!(b.sites.iter().all(|s| s.is_known()), "no placeholders left");
         assert!(!b.sites.iter().any(|s| s.name == b.input_dispatch.site.name));
+    }
+
+    /// The `lea reg, [rip+disp32]` at `at` bytes into `site` points at `global`.
+    fn lea_target(site: &Site, at: usize) -> u32 {
+        let d = i32::from_le_bytes(site.bytes[at + 3..at + 7].try_into().unwrap());
+        (site.rva as i64 + at as i64 + 7 + d as i64) as u32
+    }
+
+    #[test]
+    fn audio_and_outfit_globals_match_their_sites() {
+        assert_eq!(lea_target(&game::FRONTEND_AUDIO_READ, 0), game::FRONTEND_AUDIO);
+        assert_eq!(&game::FRONTEND_AUDIO_READ.bytes[19..23], &game::FRONTEND_SOUND_LAST_ARG.to_le_bytes());
+        assert_eq!(lea_target(&game::OUTFIT_LOCK_READ, 0), game::OUTFIT_LOCK);
+        assert_eq!(lea_target(&game::OUTFIT_REQUEST, 14), game::OUTFIT_LOCK);
+    }
+
+    #[test]
+    fn script_context_globals_match_their_sites() {
+        assert_eq!(lea_target(&game::SCRIPT_LOCK_READ, 0), game::SCRIPT_LOCK);
+        let c = game::CURRENT_SCRIPT_READ.bytes;
+        assert_eq!(u32::from_le_bytes(c[15..19].try_into().unwrap()) as usize, game::TLS_SCRIPT_CONTEXT);
+    }
+
+    #[test]
+    fn fire_pool_matches_start_fire_site() {
+        let b = game::START_FIRE.bytes;
+        assert_eq!(&b[14..17], &[0x48, 0x8d, 0x05]);
+        assert_eq!(lea_target(&game::START_FIRE, 14), game::FIRE_POOL);
     }
 }
