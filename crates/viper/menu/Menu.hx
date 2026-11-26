@@ -29,6 +29,8 @@ class MenuView extends Sprite {
 	static inline var ROW_H = 38.0;
 	static inline var PAD = 12.0;
 	static inline var MAX_ROWS = 10;
+	/** The whole menu is drawn at this size, growing from its top-left corner. */
+	public static inline var SCALE = 1.5;
 
 	static inline var BANNER = 0x1B4F8A;
 	static inline var SUB_BG = 0x000000;
@@ -67,6 +69,9 @@ class MenuView extends Sprite {
 		description = text(regular, 17, TEXT, TextFormatAlign.LEFT);
 		description.wordWrap = true;
 		description.multiline = true;
+		scaleX = scaleY = SCALE;
+		x = X * (1 - SCALE);
+		y = Y * (1 - SCALE);
 		visible = false;
 	}
 
