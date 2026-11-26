@@ -11,8 +11,9 @@ Trainers, script mods and tools, written in Rust: one `viper.exe`, double-click,
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-00a2ed?style=for-the-badge&logo=windows)
 ![Rust](https://img.shields.io/badge/Rust-SDK-dea584?style=for-the-badge&logo=rust)
 [![License](https://img.shields.io/badge/license-LGPL--2.1%2B-blue?style=for-the-badge)](LICENSE)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/vpjxTeAgd)
 
-**[Download](https://github.com/viper-community/viper/releases)** · **[Write a mod](docs/writing-a-mod.md)** · **[How it works](docs/architecture.md)**
+**[Download](https://github.com/viper-community/viper/releases)** · **[Write a mod](docs/writing-a-mod.md)** · **[How it works](docs/architecture.md)** · **[Discord](https://discord.gg/vpjxTeAgd)**
 
 </div>
 
@@ -41,6 +42,13 @@ Next time, click `viper.exe` again too.
 
 ## Default Mods
 1. `viper_trainer`: Spawning vehicles, invincibility, weapons, etc.
+
+## Community Mods
+| Mod Name | Mod Link | Built By |
+| -------- | -------- | -------- |
+|          |          |          |
+
+Be the first to make a mod and send it to us! (Look for the admins in [discord server](https://discord.gg/vpjxTeAgd))
 
 ## How to Add Mods
 Viper creates a `/mods` folder in the game folder. Any DLL you put there will be loaded as a viper mod.
