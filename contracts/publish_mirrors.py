@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Reads or replaces the VIper mirror list held by the StringSetPublisher contract on Base.
 
     python3 contracts/publish_mirrors.py show

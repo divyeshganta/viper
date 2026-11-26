@@ -10,7 +10,7 @@ Trainers, script mods and tools, written in Rust: one `viper.exe`, double-click,
 [![Downloads](https://img.shields.io/github/downloads/viper-community/viper/total?style=for-the-badge&color=ff1493)](https://github.com/viper-community/viper/releases)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-00a2ed?style=for-the-badge&logo=windows)
 ![Rust](https://img.shields.io/badge/Rust-SDK-dea584?style=for-the-badge&logo=rust)
-[![License](https://img.shields.io/badge/license-LGPL--2.1%2B-blue?style=for-the-badge)](LICENSE)
+[![License](https://img.shields.io/badge/license-LGPL--2.1%2B%20%2F%20PolyForm%20Strict-blue?style=for-the-badge)](#credits)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/vpjxTeAgd)
 
 **[Download](https://github.com/viper-community/viper/releases)** · **[Write a mod](docs/writing-a-mod.md)** · **[How it works](docs/architecture.md)** · **[Discord](https://discord.gg/vpjxTeAgd)**
@@ -172,6 +172,10 @@ which gathers fixes from [fxceless/victory-fork](https://github.com/fxceless/vic
 others (its `THIRD_PARTY.md` credits each author). `viper.exe` carries their code unmodified, under
 the GPL-3.0; `viper --license` says where the exact source is.
 
-**License:** VIper is [LGPL-2.1-or-later](LICENSE); contributions are accepted under the same
-terms. `viper.exe` links VIctory as AnyXboxX builds it (GPL-3.0-or-later), so that program as a whole is
+**License:** VIper is [LGPL-2.1-or-later](LICENSE): the SDK, the runtime, the patcher, the game
+layout, `viper.exe` and the example mods. The maintainer tooling (`crates/viper-release`,
+`contracts/`, `store/`) is under the [PolyForm Strict License 1.0.0](LICENSE-POLYFORM-STRICT): you may
+read and use it for noncommercial purposes, but not distribute it or changes to it. Contributions are
+accepted under the license of the part they change; contributions to PolyForm Strict parts also give
+the maintainers the right to license them under any terms. `viper.exe` links VIctory as AnyXboxX builds it (GPL-3.0-or-later), so that program as a whole is
 GPL-3.0-or-later. The menu font is DejaVu Sans (`crates/viper/menu/DejaVu-LICENSE`).

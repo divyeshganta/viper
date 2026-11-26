@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 # The VIper mod store: the source of the signed store-v1.toml published with every release.
 #
 # `viper-release store-index` turns this into store-v1.toml: an entry with `path` is a mod built with

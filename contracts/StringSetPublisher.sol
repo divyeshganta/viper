@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 // The VIper mirror list: http(s) folders that serve the same signed release and store files as the
 // main source. Only the owner can change it; anyone can read it with getAll(). See docs/releasing.md.
 //
