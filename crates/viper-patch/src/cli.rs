@@ -102,6 +102,7 @@ fn run_update(dir: &Path) -> Result<(), String> {
     // Asked for explicitly: ignore `update = false` and an inherited VIPER_NO_UPDATE.
     std::env::remove_var(update::NO_UPDATE_ENV);
     let opts = update::Options::default();
+    println!("this computer's A/B test group: {:04x}", update::ab_group(dir));
     match update::check_and_apply_forced(dir, &opts)? {
         update::Outcome::Updated { version, .. } => println!("updated to VIper {version}"),
         update::Outcome::UpToDate => println!("VIper {} is the newest release", opts.current_version),
@@ -121,7 +122,10 @@ fn run_store(dir: &Path, args: &[&str]) -> Result<(), String> {
         }
         ["info", id] => {
             let all = store::list(dir)?;
-            let l = all.iter().find(|l| l.m.id == *id).ok_or_else(|| format!("the store has no mod `{id}`"))?;
+            let l = all
+                .iter()
+                .find(|l| l.m.id == *id)
+                .ok_or_else(|| format!("the store has no mod `{id}`"))?;
             let m = &l.m;
             println!("{} ({}) {} by {}", m.name, m.id, m.version, m.author);
             println!("  {}", m.description);
@@ -134,7 +138,9 @@ fn run_store(dir: &Path, args: &[&str]) -> Result<(), String> {
             }
             println!(
                 "  status   {}{}",
-                l.installed.as_deref().map_or("not installed".into(), |v| format!("installed ({v})")),
+                l.installed
+                    .as_deref()
+                    .map_or("not installed".into(), |v| format!("installed ({v})")),
                 if l.compatible { "" } else { "; built for another VIper version" }
             );
             Ok(())

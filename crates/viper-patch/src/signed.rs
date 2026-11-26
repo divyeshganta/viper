@@ -16,8 +16,13 @@
 //! * **Rollback**: releases install only when newer than what runs; store indexes carry a
 //!   `serial` that may never go down (checked by the store).
 //! * **Mix-and-match and tampered downloads**: every file a document points at carries its size and
-//!   SHA-256, so a download is used only when it is exactly the file that was signed.
+//!   SHA-256, so a download is used only when it is exactly the file that was signed. That holds
+//!   over plain http too: the transport is not trusted for anything.
 //! * **Path tricks**: install paths must stay inside the VIper folder.
+//!
+//! A manifest may also list test releases (`[[test]]`) for some A/B test groups only; each copy
+//! works out its own group and picks its release itself (see [`crate::ab`]), so the same signed
+//! document goes to everyone and no copy reports its group.
 
 use std::path::{Component, Path};
 
@@ -129,6 +134,10 @@ fn check_header(what: &str, format: u32, expires: u64, now: u64) -> Result<(), S
 }
 
 /// One file of a release.
+///
+/// `sha256` and `size` are always the installed file's. It is downloaded from `url` directly, or,
+/// with `member`, taken out of the zip at `url` (the release download itself), whose own size and
+/// SHA-256 are `archive_size` and `archive_sha256`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     /// Where it goes, relative to the VIper folder (the game folder), with `/` separators.
@@ -136,6 +145,13 @@ pub struct FileEntry {
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    /// The file's name inside the zip at `url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_size: Option<u64>,
     /// The user's own file (settings): only written when it doesn't exist yet.
     #[serde(default, skip_serializing_if = "is_false")]
     pub keep: bool,
@@ -163,6 +179,78 @@ pub struct UpdateManifest {
     pub notes: String,
     #[serde(rename = "file")]
     pub files: Vec<FileEntry>,
+    /// Releases for some A/B test groups only (see [`crate::ab`]).
+    #[serde(default, rename = "test", skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<TestRelease>,
+}
+
+/// `[[test]]` in `update-v1.toml`: a release only copies in `groups` take.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestRelease {
+    /// Hex ranges of A/B test groups (`"0000-3fff"`, both ends included) or single groups (`"a7c0"`).
+    pub groups: Vec<String>,
+    pub version: String,
+    pub abi: u32,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(rename = "file")]
+    pub files: Vec<FileEntry>,
+}
+
+/// The release of a manifest a copy takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Release<'a> {
+    pub version: &'a str,
+    pub abi: u32,
+    pub notes: &'a str,
+    pub files: &'a [FileEntry],
+    /// The groups, for a test release.
+    pub groups: Option<&'a [String]>,
+}
+
+impl UpdateManifest {
+    /// The newest release for a copy in A/B test group `group`: the release for everyone, or a
+    /// newer test release that names the group.
+    pub fn release_for(&self, group: u16) -> Release<'_> {
+        let mut best = Release {
+            version: &self.version,
+            abi: self.abi,
+            notes: &self.notes,
+            files: &self.files,
+            groups: None,
+        };
+        for t in &self.tests {
+            if crate::ab::in_ranges(&t.groups, group) && is_newer(&t.version, best.version) {
+                best = Release {
+                    version: &t.version,
+                    abi: t.abi,
+                    notes: &t.notes,
+                    files: &t.files,
+                    groups: Some(&t.groups),
+                };
+            }
+        }
+        best
+    }
+}
+
+fn check_files(what: &str, files: &[FileEntry]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for f in files {
+        check_rel_path(&f.path)?;
+        check_entry(&f.url, &f.sha256)?;
+        if let Some(member) = &f.member {
+            check_rel_path(member)?;
+            match (&f.archive_sha256, f.archive_size) {
+                (Some(s), Some(_)) => check_entry(&f.url, s)?,
+                _ => return Err(format!("{what}: {} comes from a zip without the zip's sha256 and size", f.path)),
+            }
+        }
+        if !seen.insert(f.path.to_ascii_lowercase()) {
+            return Err(format!("{what}: {} is listed twice", f.path));
+        }
+    }
+    Ok(())
 }
 
 /// One mod in the store.
@@ -214,20 +302,29 @@ pub struct StoreIndex {
 /// Parses and checks a signed update manifest, at time `now` (Unix seconds).
 pub fn parse_update(doc: &[u8], sig: &[u8], keys: &[VerifyingKey], now: u64) -> Result<UpdateManifest, String> {
     verify(doc, sig, keys)?;
-    let m: UpdateManifest = toml::from_str(std::str::from_utf8(doc).map_err(|_| "manifest is not UTF-8")?)
-        .map_err(|e| format!("manifest: {e}"))?;
+    let m: UpdateManifest =
+        toml::from_str(std::str::from_utf8(doc).map_err(|_| "manifest is not UTF-8")?).map_err(|e| format!("manifest: {e}"))?;
     if m.kind != KIND_UPDATE {
         return Err(format!("manifest: kind is `{}`, expected `{KIND_UPDATE}`", m.kind));
     }
     check_header("manifest", m.format, m.expires, now)?;
     semver::Version::parse(&m.version).map_err(|e| format!("manifest: version {}: {e}", m.version))?;
-    let mut seen = std::collections::BTreeSet::new();
-    for f in &m.files {
-        check_rel_path(&f.path)?;
-        check_entry(&f.url, &f.sha256)?;
-        if !seen.insert(f.path.to_ascii_lowercase()) {
-            return Err(format!("manifest: {} is listed twice", f.path));
+    check_files("manifest", &m.files)?;
+    // Every release in it has its own version: one version is always the same files.
+    let mut versions = std::collections::BTreeSet::from([semver::Version::parse(&m.version).map_err(|e| e.to_string())?]);
+    for t in &m.tests {
+        let what = format!("manifest: test release {}", t.version);
+        let v = semver::Version::parse(&t.version).map_err(|e| format!("{what}: {e}"))?;
+        if !versions.insert(v) {
+            return Err(format!("{what}: the version is used twice"));
         }
+        if t.groups.is_empty() {
+            return Err(format!("{what}: names no A/B test groups"));
+        }
+        for g in &t.groups {
+            crate::ab::parse_range(g).map_err(|e| format!("{what}: {e}"))?;
+        }
+        check_files(&what, &t.files)?;
     }
     Ok(m)
 }
@@ -263,8 +360,8 @@ pub fn parse_store(doc: &[u8], sig: &[u8], keys: &[VerifyingKey], now: u64) -> R
 }
 
 fn check_entry(url: &str, sha: &str) -> Result<(), String> {
-    if !url.starts_with("https://") {
-        return Err(format!("{url}: only https URLs are used"));
+    if !crate::fetch::is_web_url(url) {
+        return Err(format!("{url}: only http and https URLs are used"));
     }
     if sha.len() != 64 || unhex(sha).is_err() {
         return Err(format!("{url}: bad sha256"));
@@ -279,7 +376,9 @@ pub fn check_rel_path(p: &str) -> Result<(), String> {
         return bad();
     }
     // Windows drops trailing dots and spaces from names, so `..` hides as `.. ` or `...` too.
-    if p.split('/').any(|seg| seg.is_empty() || seg.trim_end_matches(['.', ' ']).is_empty() || seg != seg.trim_end_matches(['.', ' '])) {
+    if p.split('/')
+        .any(|seg| seg.is_empty() || seg.trim_end_matches(['.', ' ']).is_empty() || seg != seg.trim_end_matches(['.', ' ']))
+    {
         return bad();
     }
     if Path::new(p).components().any(|c| !matches!(c, Component::Normal(_))) {
@@ -403,8 +502,21 @@ size = 3
             assert!(check_rel_path(ok).is_ok(), "{ok}");
         }
         for bad in [
-            "../x", "/etc/x", "C:/x", "a\\b", "mods/../../x", "a/./b", "x:stream", "", "a//b", "mods/.. ", "x...", "NUL",
-            "con.txt", "mods/COM1.dll", "lpt9",
+            "../x",
+            "/etc/x",
+            "C:/x",
+            "a\\b",
+            "mods/../../x",
+            "a/./b",
+            "x:stream",
+            "",
+            "a//b",
+            "mods/.. ",
+            "x...",
+            "NUL",
+            "con.txt",
+            "mods/COM1.dll",
+            "lpt9",
         ] {
             assert!(check_rel_path(bad).is_err(), "{bad}");
         }
@@ -419,6 +531,56 @@ size = 3
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.0.9", "0.1.0"));
         assert!(!is_newer("junk", "0.1.0"));
+    }
+
+    fn with_tests(tests: &str) -> String {
+        let file = "path = \"viper.exe\"\nurl = \"https://example.invalid/t.exe\"\nsha256 = \"1111111111111111111111111111111111111111111111111111111111111111\"\nsize = 4\n";
+        let mut s = MANIFEST.to_string();
+        for (groups, version) in tests.split(';').filter(|t| !t.is_empty()).map(|t| t.split_once(' ').unwrap()) {
+            s.push_str(&format!(
+                "\n[[test]]\ngroups = {groups}\nversion = \"{version}\"\nabi = 2\n\n[[test.file]]\n{file}"
+            ));
+        }
+        s
+    }
+
+    #[test]
+    fn test_releases_go_to_their_groups() {
+        let doc = with_tests(r#"["0000-3fff"] 0.3.0-beta.1;["3000-3fff","c000"] 0.3.0-beta.2"#);
+        let m = parse_update(doc.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).unwrap();
+        assert_eq!(m.tests.len(), 2);
+        assert_eq!(m.release_for(0x0000).version, "0.3.0-beta.1");
+        assert_eq!(m.release_for(0x0000).files[0].url, "https://example.invalid/t.exe");
+        assert_eq!(m.release_for(0x3500).version, "0.3.0-beta.2", "the newest the group may take");
+        assert_eq!(m.release_for(0xc000).version, "0.3.0-beta.2");
+        let everyone = m.release_for(0x4000);
+        assert_eq!((everyone.version, everyone.groups), ("0.2.0", None));
+        assert_eq!(everyone.files[0].url, "https://example.invalid/viper.exe");
+
+        // A test release older than the one for everyone is not taken.
+        let doc = with_tests(r#"["0000-ffff"] 0.1.5"#);
+        let m = parse_update(doc.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).unwrap();
+        assert_eq!(m.release_for(0x1000).version, "0.2.0");
+
+        // Written and read back the same.
+        let again = toml::to_string(&m).unwrap();
+        assert_eq!(parse_update(again.as_bytes(), sign(&again).as_bytes(), &keys(), NOW).unwrap(), m);
+    }
+
+    #[test]
+    fn bad_test_releases_are_refused() {
+        for bad in [
+            r#"[] 0.3.0"#,
+            r#"["3fff-0000"] 0.3.0"#,
+            r#"["00-3f"] 0.3.0"#,
+            r#"["0x10"] 0.3.0"#,
+            r#"["0000-3fff"] 0.2.0"#,
+            r#"["0000"] 0.3.0;["0001"] 0.3.0"#,
+            r#"["0000"] three"#,
+        ] {
+            let doc = with_tests(bad);
+            assert!(parse_update(doc.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).is_err(), "{bad}");
+        }
     }
 
     #[test]

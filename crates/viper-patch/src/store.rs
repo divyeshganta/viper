@@ -21,12 +21,16 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use viper_layout::ABI_VERSION;
 
-use crate::fetch::{self, write_atomic};
+use crate::fetch::write_atomic;
 use crate::mods;
 use crate::signed::{self, sha256_hex, StoreIndex, StoreMod, MAX_DOC};
 
 /// Where the index is published.
-pub const INDEX_URL: &str = "https://github.com/blu3j4ne/viper/releases/latest/download/store-v1.toml";
+pub const INDEX_FILE: &str = "store-v1.toml";
+
+fn index_url() -> String {
+    format!("{}/{INDEX_FILE}", crate::update::source())
+}
 /// Where revoked mods are moved, inside the mods folder.
 pub const DISABLED_DIR: &str = ".disabled";
 /// Largest mod accepted.
@@ -77,9 +81,9 @@ impl State {
 }
 
 /// Downloads and checks the index, and records its serial.
-pub fn fetch_index(url: &str, state: &mut State) -> Result<StoreIndex, String> {
-    let doc = fetch::get(url, MAX_DOC)?;
-    let sig = fetch::get(&format!("{url}.sig"), 1024)?;
+/// Falls back to the on-chain mirrors (see [`crate::registry`]) when `url` can't be reached.
+pub fn fetch_index(url: &str, state: &mut State, log: fn(&str)) -> Result<StoreIndex, String> {
+    let (doc, sig) = crate::registry::get_signed(url, MAX_DOC, 1024, log)?;
     accept_index(&doc, &sig, &signed::release_keys(), signed::now(), state)
 }
 
@@ -112,7 +116,9 @@ pub fn disable_revoked(dir: &Path, index: &StoreIndex, state: &mut State, log: f
     for m in mods::scan_files(dir)? {
         let Ok(data) = std::fs::read(&m) else { continue };
         let sha = sha256_hex(&data);
-        let Some(r) = index.revoked.iter().find(|r| r.sha256.eq_ignore_ascii_case(&sha)) else { continue };
+        let Some(r) = index.revoked.iter().find(|r| r.sha256.eq_ignore_ascii_case(&sha)) else {
+            continue;
+        };
         let name = m.file_name().unwrap_or_default().to_owned();
         let to = mods::dir(dir).join(DISABLED_DIR).join(&name);
         std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
@@ -144,8 +150,9 @@ pub struct Listing {
 pub fn list(dir: &Path) -> Result<Vec<Listing>, String> {
     let mut state = State::load(dir)?;
     state.prune(dir);
-    let index = fetch_index(INDEX_URL, &mut state)?;
-    disable_revoked(dir, &index, &mut state, |l| println!("{l}"))?;
+    let log: fn(&str) = |l| println!("{l}");
+    let index = fetch_index(&index_url(), &mut state, log)?;
+    disable_revoked(dir, &index, &mut state, log)?;
     state.save(dir)?;
     Ok(index
         .mods
@@ -161,23 +168,29 @@ pub fn list(dir: &Path) -> Result<Vec<Listing>, String> {
 /// Whether `m` matches `query` (case-insensitive, in its id, name, author or description).
 pub fn matches(m: &StoreMod, query: &str) -> bool {
     let q = query.to_lowercase();
-    [&m.id, &m.name, &m.author, &m.description].iter().any(|s| s.to_lowercase().contains(&q))
+    [&m.id, &m.name, &m.author, &m.description]
+        .iter()
+        .any(|s| s.to_lowercase().contains(&q))
 }
 
-fn download(m: &StoreMod) -> Result<Vec<u8>, String> {
+fn download(m: &StoreMod, log: fn(&str)) -> Result<Vec<u8>, String> {
     if m.size > MAX_MOD {
         return Err(format!("{}: {} bytes is more than a mod may be", m.id, m.size));
     }
-    fetch::get_checked(&m.url, m.size, &m.sha256)
+    crate::registry::get_checked(&m.url, m.size, &m.sha256, log)
 }
 
 /// Installs (or updates) mod `id` from the index into `mods/`. Returns the installed version.
 pub fn install(dir: &Path, id: &str, log: fn(&str)) -> Result<String, String> {
     let mut state = State::load(dir)?;
     state.prune(dir);
-    let index = fetch_index(INDEX_URL, &mut state)?;
+    let index = fetch_index(&index_url(), &mut state, log)?;
     disable_revoked(dir, &index, &mut state, log)?;
-    let m = index.mods.iter().find(|m| m.id == id).ok_or_else(|| format!("the store has no mod `{id}`"))?;
+    let m = index
+        .mods
+        .iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| format!("the store has no mod `{id}`"))?;
     if index.revoked.iter().any(|r| r.sha256.eq_ignore_ascii_case(&m.sha256)) {
         return Err(format!("{} {} was withdrawn from the store", m.id, m.version));
     }
@@ -212,7 +225,7 @@ pub fn install_from(dir: &Path, m: &StoreMod, state: &mut State, log: fn(&str)) 
     }
     if !std::fs::read(&dest).is_ok_and(|h| sha256_hex(&h).eq_ignore_ascii_case(&m.sha256)) {
         log(&format!("downloading {} {} ({} KiB)", m.name, m.version, m.size.div_ceil(1024)));
-        let data = download(m)?;
+        let data = download(m, log)?;
         write_atomic(&dest, &data)?;
         log(&format!("installed {} {} as {}", m.name, m.version, dest.display()));
     }
@@ -260,11 +273,18 @@ pub fn upgrade_all(dir: &Path, log: fn(&str)) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     // Read even with no store mods installed: revocations apply to every DLL in the folder.
-    let index = fetch_index(INDEX_URL, &mut state)?;
+    let index = match fetch_index(&index_url(), &mut state, log) {
+        Ok(i) => i,
+        // No index published yet: nothing to update or revoke.
+        Err(e) if crate::fetch::is_not_found(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
     disable_revoked(dir, &index, &mut state, log)?;
     let mut done = Vec::new();
     for (id, inst) in state.installed.clone() {
-        let Some(m) = index.mods.iter().find(|m| m.id == id) else { continue };
+        let Some(m) = index.mods.iter().find(|m| m.id == id) else {
+            continue;
+        };
         if !signed::is_newer(&m.version, &inst.version) {
             continue;
         }
@@ -275,7 +295,9 @@ pub fn upgrade_all(dir: &Path, log: fn(&str)) -> Result<Vec<String>, String> {
         if index.revoked.iter().any(|r| r.sha256.eq_ignore_ascii_case(&m.sha256)) {
             continue;
         }
-        let have = std::fs::read(mods::dir(dir).join(&inst.file)).map(|b| sha256_hex(&b)).unwrap_or_default();
+        let have = std::fs::read(mods::dir(dir).join(&inst.file))
+            .map(|b| sha256_hex(&b))
+            .unwrap_or_default();
         if !have.eq_ignore_ascii_case(&inst.sha256) {
             log(&format!("{id}: its file was changed since it was installed; not updating it"));
             continue;

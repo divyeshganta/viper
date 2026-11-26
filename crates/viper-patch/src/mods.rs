@@ -97,17 +97,42 @@ fn load(path: &Path) -> Result<ModFile, String> {
 /// File name the built-in mod gets in the mods folder.
 pub const BUILT_IN_FILE: &str = "viper_trainer.dll";
 
-/// Creates the mods folder with the built-in mod in it, if there is no folder yet. Returns whether
-/// it did.
+/// Where the SHA-256 of the built-in mod copy VIper last put in the folder is kept.
+const BUILT_IN_STATE: &str = ".built-in.sha256";
+
+/// Keeps `mods/viper_trainer.dll` the trainer built into this program: creates the folder with it
+/// on the first start, and after an update replaces the copy VIper put there earlier, but only
+/// while it is untouched (a trainer the player replaced or deleted is left as it is). Returns
+/// whether it wrote the file.
 pub fn seed(game_dir: &Path) -> Result<bool, String> {
+    use crate::signed::sha256_hex;
+    let Some(dll) = easy::default_mod() else { return Ok(false) };
     let d = dir(game_dir);
-    if d.exists() {
+    let file = d.join(BUILT_IN_FILE);
+    let state = d.join(BUILT_IN_STATE);
+    let now = sha256_hex(dll);
+    let write = || -> Result<bool, String> {
+        std::fs::create_dir_all(&d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+        crate::fetch::write_atomic(&file, dll)?;
+        crate::fetch::write_atomic(&state, now.as_bytes())?;
+        Ok(true)
+    };
+    if !d.exists() {
+        return write();
+    }
+    let Ok(have) = std::fs::read(&file) else { return Ok(false) }; // deleted by the player
+    let have = sha256_hex(&have);
+    if have == now {
+        if std::fs::read_to_string(&state).map_or(true, |s| s.trim() != now) {
+            crate::fetch::write_atomic(&state, now.as_bytes())?;
+        }
         return Ok(false);
     }
-    let Some(dll) = easy::default_mod() else { return Ok(false) };
-    std::fs::create_dir_all(&d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
-    crate::fetch::write_atomic(&d.join(BUILT_IN_FILE), dll)?;
-    Ok(true)
+    let ours = std::fs::read_to_string(&state).is_ok_and(|s| s.trim() == have);
+    if ours {
+        return write();
+    }
+    Ok(false) // the player's own trainer build
 }
 
 /// What to link for the game in `game_dir`: the mods folder (created with the built-in mod in it
@@ -167,6 +192,31 @@ mod tests {
         std::fs::write(dir(&d).join("x.dll"), b"x").unwrap();
         std::fs::write(dir(&d).join("x.toml"), "[keys]\nhello = \"NotAKey\"\n").unwrap();
         assert!(scan(&d).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_built_in_copy_follows_updates_unless_changed() {
+        let Some(dll) = easy::default_mod() else { return };
+        let d = std::env::temp_dir().join(format!("viper-mods-test-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let file = dir(&d).join(BUILT_IN_FILE);
+        assert!(seed(&d).unwrap(), "first start creates it");
+        assert_eq!(std::fs::read(&file).unwrap(), dll);
+        assert!(!seed(&d).unwrap(), "nothing to do");
+        // An older built-in copy, recorded as ours: replaced.
+        std::fs::write(&file, b"older trainer").unwrap();
+        std::fs::write(dir(&d).join(BUILT_IN_STATE), crate::signed::sha256_hex(b"older trainer")).unwrap();
+        assert!(seed(&d).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), dll);
+        // The player's own build: kept.
+        std::fs::write(&file, b"my trainer").unwrap();
+        assert!(!seed(&d).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), b"my trainer");
+        // Deleted: stays deleted.
+        std::fs::remove_file(&file).unwrap();
+        assert!(!seed(&d).unwrap());
+        assert!(!file.exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

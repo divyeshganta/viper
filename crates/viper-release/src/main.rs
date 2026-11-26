@@ -2,7 +2,9 @@
 //!
 //! ```text
 //! viper-release keygen                          new key pair: secret (hex) on stdout, public key to keys/update.pub
-//! viper-release update-manifest --version V --base-url URL --out update-v1.toml <package-dir>
+//! viper-release update-manifest --version V --zip viper-V-windows.zip --zip-url URL --out update-v1.toml
+//! viper-release add-test --groups 0000-3fff --release test.toml update-v1.toml
+//!                                               offer the release in test.toml to some A/B test groups
 //! viper-release store-index --source store/mods.toml --tag TAG --out store-v1.toml
 //! viper-release renew <file>...                 push a document's expiry out again (then sign it)
 //! viper-release sign <file>...                  writes <file>.sig with the key(s) in $VIPER_SIGNING_KEY
@@ -28,7 +30,12 @@ viper-release: sign VIper updates and the mod store index
 
   viper-release keygen [--public FILE]          new key pair; the secret key (hex) goes to stdout,
                                                 the public key to FILE (default keys/update.pub)
-  viper-release update-manifest --version V --base-url URL --out FILE [--expires-days N] <package-dir>
+  viper-release update-manifest --version V --zip ZIP --zip-url URL --out FILE [--expires-days N]
+                                                (or --base-url URL <package-dir>: one asset per file)
+  viper-release add-test --groups RANGES --release TEST FILE
+                                                add the release of manifest TEST to manifest FILE as a
+                                                test release for A/B test groups RANGES (hex, comma-
+                                                separated: 0000-3fff,a7c0); then sign FILE
   viper-release store-index --source FILE --tag TAG --out FILE [--expires-days N]
   viper-release renew [--expires-days N] FILE...  move a document's expiry to N days from now
   viper-release sign FILE...                    sign with the key(s) in $VIPER_SIGNING_KEY
@@ -56,6 +63,7 @@ fn main() {
     match cmd.as_str() {
         "keygen" => keygen(rest),
         "update-manifest" => update_manifest(rest),
+        "add-test" => add_test(rest),
         "store-index" => store_index(rest),
         "renew" => renew(rest),
         "sign" => rest.iter().for_each(|f| sign(Path::new(f))),
@@ -126,7 +134,10 @@ fn signing_keys() -> Vec<SigningKey> {
 
 fn expiry(opts: &[(String, String)]) -> u64 {
     let days = opt(opts, "expires-days").map_or(DEFAULT_EXPIRY_DAYS, |d| {
-        d.parse().ok().filter(|&d| (1..=3650).contains(&d)).unwrap_or_else(|| fail("--expires-days takes 1 to 3650"))
+        d.parse()
+            .ok()
+            .filter(|&d| (1..=3650).contains(&d))
+            .unwrap_or_else(|| fail("--expires-days takes 1 to 3650"))
     });
     signed::now() + days * 86_400
 }
@@ -205,29 +216,63 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
 }
 
 fn update_manifest(args: &[String]) {
-    let (opts, pos) = options(args, &["version", "base-url", "out", "notes", "expires-days"]);
-    let [dir] = pos.as_slice() else { fail("give one package directory") };
+    let (opts, pos) = options(args, &["version", "base-url", "zip", "zip-url", "out", "notes", "expires-days"]);
     let version = need(&opts, "version");
     semver::Version::parse(version).unwrap_or_else(|e| fail(format!("--version {version}: {e}")));
-    let base = need(&opts, "base-url").trim_end_matches('/');
-    let mut files = Vec::new();
-    walk(Path::new(dir), "", &mut files);
-    let mut assets = std::collections::BTreeSet::new();
-    let mut entries = Vec::new();
-    for (rel, path) in files {
+    let entry = |rel: String, data: &[u8], url: String| {
         signed::check_rel_path(&rel).unwrap_or_else(|e| fail(e));
-        if !assets.insert(asset_name(&rel).to_ascii_lowercase()) {
-            fail(format!("two package files would share the release asset name {}", asset_name(&rel)));
-        }
-        let data = std::fs::read(&path).unwrap_or_else(|e| fail(format!("cannot read {}: {e}", path.display())));
-        entries.push(FileEntry {
-            url: format!("{base}/{}", asset_name(&rel)),
-            sha256: sha256_hex(&data),
+        FileEntry {
+            url,
+            sha256: sha256_hex(data),
             size: data.len() as u64,
             keep: USER_FILES.contains(&rel.as_str()),
             optional: rel.starts_with("mods/"),
             path: rel,
-        });
+            member: None,
+            archive_sha256: None,
+            archive_size: None,
+        }
+    };
+    let mut entries = Vec::new();
+    match (opt(&opts, "zip"), pos.as_slice()) {
+        // The release download: every file in the zip, taken out of it by the updater.
+        (Some(zip_path), []) => {
+            use std::io::Read;
+            let url = need(&opts, "zip-url").to_string();
+            let zip = std::fs::read(zip_path).unwrap_or_else(|e| fail(format!("cannot read {zip_path}: {e}")));
+            let mut z = zip::ZipArchive::new(std::io::Cursor::new(&zip)).unwrap_or_else(|e| fail(format!("{zip_path}: {e}")));
+            for i in 0..z.len() {
+                let mut f = z.by_index(i).unwrap_or_else(|e| fail(format!("{zip_path}: {e}")));
+                if f.is_dir() {
+                    continue;
+                }
+                let name = f.name().replace('\\', "/");
+                let mut data = Vec::new();
+                f.read_to_end(&mut data)
+                    .unwrap_or_else(|e| fail(format!("{zip_path}: {name}: {e}")));
+                let mut e = entry(name.clone(), &data, url.clone());
+                e.member = Some(name);
+                e.archive_sha256 = Some(sha256_hex(&zip));
+                e.archive_size = Some(zip.len() as u64);
+                entries.push(e);
+            }
+        }
+        // A folder laid out like an install, each file its own release asset.
+        (None, [dir]) => {
+            let base = need(&opts, "base-url").trim_end_matches('/');
+            let mut files = Vec::new();
+            walk(Path::new(dir), "", &mut files);
+            let mut assets = std::collections::BTreeSet::new();
+            for (rel, path) in files {
+                if !assets.insert(asset_name(&rel).to_ascii_lowercase()) {
+                    fail(format!("two package files would share the release asset name {}", asset_name(&rel)));
+                }
+                let data = std::fs::read(&path).unwrap_or_else(|e| fail(format!("cannot read {}: {e}", path.display())));
+                let url = format!("{base}/{}", asset_name(&rel));
+                entries.push(entry(rel, &data, url));
+            }
+        }
+        _ => fail("give either --zip FILE --zip-url URL, or --base-url URL and one package folder"),
     }
     let m = UpdateManifest {
         kind: KIND_UPDATE.into(),
@@ -238,8 +283,47 @@ fn update_manifest(args: &[String]) {
         abi: viper_layout::ABI_VERSION,
         notes: opt(&opts, "notes").unwrap_or("").into(),
         files: entries,
+        tests: Vec::new(),
     };
     write_toml(Path::new(need(&opts, "out")), &m);
+}
+
+fn read_manifest(f: &str) -> UpdateManifest {
+    let text = std::fs::read_to_string(f).unwrap_or_else(|e| fail(format!("cannot read {f}: {e}")));
+    toml::from_str(&text).unwrap_or_else(|e| fail(format!("{f}: {e}")))
+}
+
+/// Adds the release of one manifest (written with `update-manifest`) to another as a test release.
+fn add_test(args: &[String]) {
+    let (opts, pos) = options(args, &["groups", "release"]);
+    let [file] = pos.as_slice() else {
+        fail("give one manifest to add the test release to")
+    };
+    let groups: Vec<String> = need(&opts, "groups").split(',').map(|g| g.trim().to_ascii_lowercase()).collect();
+    for g in &groups {
+        viper_patch::ab::parse_range(g).unwrap_or_else(|e| fail(e));
+    }
+    let t = read_manifest(need(&opts, "release"));
+    let mut m = read_manifest(file);
+    if !t.tests.is_empty() {
+        fail("the test release's manifest has test releases of its own");
+    }
+    if !signed::is_newer(&t.version, &m.version) {
+        fail(format!(
+            "test release {} is not newer than {}, the release for everyone: no copy would take it",
+            t.version, m.version
+        ));
+    }
+    // Replacing a test release of the same version (to change its groups) is fine.
+    m.tests.retain(|x| x.version != t.version);
+    m.tests.push(signed::TestRelease {
+        groups,
+        version: t.version,
+        abi: t.abi,
+        notes: t.notes,
+        files: t.files,
+    });
+    write_toml(Path::new(file), &m);
 }
 
 /// A store entry as kept in the repository: either complete, or with `path` (a file built with

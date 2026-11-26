@@ -27,6 +27,9 @@
 //! `[viper] update = false` in `viper.toml` turns all of it off, as does the environment variable
 //! `VIPER_NO_UPDATE`.
 //!
+//! A manifest may also carry test releases for some A/B test groups; each copy takes the newest
+//! release its own group may have (see [`crate::ab`]).
+//!
 //! The manifest's file name carries its format (`-v1`). Should the format ever change, releases
 //! keep publishing a `-v1` manifest describing a release whose updater reads the new format, so
 //! every installed copy can still get there.
@@ -39,11 +42,28 @@ use viper_layout::ABI_VERSION;
 use viper_rt::config::{Config, Settings};
 
 use crate::fetch;
+use crate::registry;
 use crate::signed::{self, sha256_hex, FileEntry, MAX_DOC, PLATFORM};
 use crate::store;
 
-/// Where the newest release's manifest is published.
-pub const MANIFEST_URL: &str = "https://github.com/blu3j4ne/viper/releases/latest/download/update-v1.toml";
+/// Where the newest release's files are published.
+pub const RELEASES_URL: &str = "https://github.com/viper-community/viper/releases/latest/download";
+/// The newest release's manifest.
+pub const MANIFEST_FILE: &str = "update-v1.toml";
+/// Points the updater and the store at another http(s) folder holding `update-v1.toml`,
+/// `store-v1.toml` and their signatures (a mirror, or a test server). They must still be signed
+/// with a release key, so this can't make the updater install anything else. When the source
+/// can't be reached, the mirrors listed on chain are tried (see [`crate::registry`]).
+pub const SOURCE_ENV: &str = "VIPER_UPDATE_SOURCE";
+
+/// The folder the signed documents come from: [`SOURCE_ENV`] if set to an http(s) URL, else
+/// [`RELEASES_URL`].
+pub fn source() -> String {
+    match std::env::var(SOURCE_ENV) {
+        Ok(u) if crate::fetch::is_web_url(&u) => u.trim_end_matches('/').to_string(),
+        _ => RELEASES_URL.into(),
+    }
+}
 /// Set in the environment to skip updates (the updater sets it for the programs it starts, so a
 /// restart never checks twice).
 pub const NO_UPDATE_ENV: &str = "VIPER_NO_UPDATE";
@@ -69,7 +89,10 @@ pub enum Outcome {
     /// A newer release was not installed: the player chose to skip it, now or for a while.
     Skipped,
     /// Updated to `version`. With `restart`, the running program was replaced: start it again.
-    Updated { version: String, restart: bool },
+    Updated {
+        version: String,
+        restart: bool,
+    },
 }
 
 pub struct Options {
@@ -114,6 +137,30 @@ struct UpdateState {
     /// Unix seconds before which the player asked not to be asked.
     #[serde(default)]
     snooze_until: u64,
+    /// Stands in for the machine ID in the A/B test group, on a computer without one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ab_id: String,
+}
+
+/// This copy's A/B test group (see [`crate::ab`]): [`crate::ab::GROUP_ENV`] if set, else from
+/// the machine ID, else from a random value kept in the VIper folder.
+pub fn ab_group(dir: &Path) -> u16 {
+    if let Some(g) = std::env::var(crate::ab::GROUP_ENV)
+        .ok()
+        .and_then(|g| crate::ab::parse_group(&g).ok())
+    {
+        return g;
+    }
+    if let Some(id) = crate::ab::machine_id() {
+        return crate::ab::group_of(&id);
+    }
+    let mut state = UpdateState::load(dir);
+    if state.ab_id.is_empty() {
+        state.ab_id = crate::ab::random_id();
+        // Unsaved, the group may change next time; that is all.
+        let _ = state.save(dir);
+    }
+    crate::ab::group_of(&state.ab_id)
 }
 
 impl UpdateState {
@@ -132,7 +179,7 @@ impl UpdateState {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            manifest_url: MANIFEST_URL.into(),
+            manifest_url: format!("{}/{MANIFEST_FILE}", source()),
             current_version: env!("CARGO_PKG_VERSION").into(),
             current_exe: std::env::current_exe().ok(),
             log: |l| eprintln!("{l}"),
@@ -171,7 +218,8 @@ pub fn previous_path(exe: &Path) -> PathBuf {
 }
 
 fn is_previous(exe: &Path) -> bool {
-    exe.file_stem().is_some_and(|s| s.to_string_lossy().to_ascii_lowercase().ends_with(".previous"))
+    exe.file_stem()
+        .is_some_and(|s| s.to_string_lossy().to_ascii_lowercase().ends_with(".previous"))
 }
 
 /// Checks for a newer signed release and installs it into `dir` (the VIper folder, which is the
@@ -216,6 +264,8 @@ fn run(dir: &Path, opts: &Options, ask: bool) -> Result<Outcome, String> {
     if !cfg!(windows) && !cfg!(test) {
         return Err(format!("releases are published for {PLATFORM} only"));
     }
+    // Before the state is loaded: it may write a new `ab_id` there.
+    let group = ab_group(dir);
     let mut state = UpdateState::load(dir);
     let now = signed::now();
     if ask && state.snooze_until > now {
@@ -228,18 +278,31 @@ fn run(dir: &Path, opts: &Options, ask: bool) -> Result<Outcome, String> {
         return Ok(Outcome::Skipped);
     }
     log("VIper: checking for updates");
-    let doc = fetch::get(&opts.manifest_url, MAX_DOC)?;
-    let sig = fetch::get(&format!("{}.sig", opts.manifest_url), 4096)?;
+    let (doc, sig) = match registry::get_signed(&opts.manifest_url, MAX_DOC, 4096, log) {
+        Ok(d) => d,
+        // The release has no manifest (an early release, or one published before its documents
+        // were signed): nothing to update to, which is not an error.
+        Err(e) if fetch::is_not_found(&e) => {
+            if opts.store {
+                if let Err(e) = store::upgrade_all(dir, log) {
+                    log(&format!("VIper: mod updates skipped: {e}"));
+                }
+            }
+            return Ok(Outcome::UpToDate);
+        }
+        Err(e) => return Err(e),
+    };
     let m = signed::parse_update(&doc, &sig, &signed::release_keys(), signed::now())?;
     if m.platform != PLATFORM {
         return Err(format!("the update is for {}, not {PLATFORM}", m.platform));
     }
-    let newer = signed::is_newer(&m.version, &opts.current_version);
+    let r = m.release_for(group);
+    let newer = signed::is_newer(r.version, &opts.current_version);
     let decision = if newer && ask {
         (opts.ask)(&Offer {
             current: opts.current_version.clone(),
-            version: m.version.clone(),
-            notes: m.notes.clone(),
+            version: r.version.into(),
+            notes: r.notes.into(),
         })
     } else {
         Decision::Update
@@ -251,22 +314,25 @@ fn run(dir: &Path, opts: &Options, ask: bool) -> Result<Outcome, String> {
         }
     }
     let outcome = if newer && decision != Decision::Update {
-        log(&format!("VIper: {} is available; skipped", m.version));
+        log(&format!("VIper: {} is available; skipped", r.version));
         Outcome::Skipped
     } else if newer {
-        log(&format!("VIper: updating {} -> {}", opts.current_version, m.version));
-        if !m.notes.is_empty() {
-            log(&format!("  {}", m.notes));
+        let test = r.groups.map_or(String::new(), |g| {
+            format!(" (a test release, for A/B test groups {})", g.join(", "))
+        });
+        log(&format!("VIper: updating {} -> {}{test}", opts.current_version, r.version));
+        if !r.notes.is_empty() {
+            log(&format!("  {}", r.notes));
         }
-        let restart = install(dir, &m.files, &m.version, opts)?;
-        if m.abi != ABI_VERSION {
+        let restart = install(dir, r.files, r.version, opts)?;
+        if r.abi != ABI_VERSION {
             log(&format!(
                 "VIper: this release links mods built for VIper ABI {}; mods built for ABI {ABI_VERSION} need updating",
-                m.abi
+                r.abi
             ));
         }
         Outcome::Updated {
-            version: m.version,
+            version: r.version.into(),
             restart,
         }
     } else {
@@ -337,14 +403,33 @@ fn install(dir: &Path, files: &[FileEntry], version: &str, opts: &Options) -> Re
     let todo = plan(dir, files);
     // 3. Download everything first.
     let mut got = Vec::with_capacity(todo.len());
+    // Release zips, downloaded once however many files come out of each.
+    let mut zips: Vec<(String, Vec<u8>)> = Vec::new();
     for f in &todo {
         signed::check_rel_path(&f.path)?;
-        if f.size > MAX_FILE {
-            return Err(format!("{}: {} bytes is more than an update file may be", f.path, f.size));
+        let too_big = |n: u64| n > MAX_FILE;
+        if too_big(f.size) || f.archive_size.is_some_and(too_big) {
+            return Err(format!("{}: more than an update file may be", f.path));
         }
-        log(&format!("  downloading {} ({} KiB)", f.path, f.size.div_ceil(1024)));
-        got.push((dir.join(&f.path), fetch::get_checked(&f.url, f.size, &f.sha256)?));
+        let data = match (&f.member, &f.archive_sha256, f.archive_size) {
+            (Some(member), Some(zsha), Some(zsize)) => {
+                if !zips.iter().any(|(u, _)| *u == f.url) {
+                    let name = f.url.rsplit('/').next().unwrap_or(&f.url);
+                    log(&format!("  downloading {name} ({} KiB)", zsize.div_ceil(1024)));
+                    zips.push((f.url.clone(), registry::get_checked(&f.url, zsize, zsha, log)?));
+                }
+                let zip = &zips.iter().find(|(u, _)| *u == f.url).expect("just added").1;
+                fetch::zip_member(zip, member, f.size, &f.sha256)?
+            }
+            (Some(_), _, _) => return Err(format!("{}: comes from a zip with no checksum", f.path)),
+            _ => {
+                log(&format!("  downloading {} ({} KiB)", f.path, f.size.div_ceil(1024)));
+                registry::get_checked(&f.url, f.size, &f.sha256, log)?
+            }
+        };
+        got.push((dir.join(&f.path), data));
     }
+    drop(zips);
     // 4. Stage.
     let mut staged = Vec::with_capacity(got.len());
     let cleanup = |staged: &[(PathBuf, PathBuf)]| {
@@ -366,16 +451,32 @@ fn install(dir: &Path, files: &[FileEntry], version: &str, opts: &Options) -> Re
         staged.push((dest.clone(), s));
     }
     drop(got);
-    // 5. The new updater must work.
+    // 5. The new updater must work, and be the version the manifest says: test each of the
+    // release's programs as it will be after the update (staged if it changes, else the installed
+    // one). A program left unchanged that reports another version would make every later start
+    // offer this release again.
     let exe = opts.current_exe.as_deref();
-    for (dest, s) in &staged {
+    for f in files {
+        let dest = dir.join(&f.path);
         let name = dest.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-        let running = exe.is_some_and(|e| same_file(dest, e));
-        if running || SELF_TESTED.contains(&name.as_str()) {
-            if let Err(e) = run_self_test(s, version) {
-                cleanup(&staged);
-                return Err(format!("the new {} failed its self-test, so nothing was installed: {e}", rel(dir, dest)));
-            }
+        let running = exe.is_some_and(|e| same_file(&dest, e));
+        if !(running || SELF_TESTED.contains(&name.as_str())) {
+            continue;
+        }
+        let after = staged
+            .iter()
+            .find(|(d, _)| *d == dest)
+            .map(|(_, s)| s.clone())
+            .unwrap_or(dest.clone());
+        if !after.exists() {
+            continue; // an optional program the player removed
+        }
+        if let Err(e) = run_self_test(&after, version) {
+            cleanup(&staged);
+            return Err(format!(
+                "the release's {} failed its self-test, so nothing was installed: {e}",
+                f.path
+            ));
         }
     }
     // 6. Journal, then swap.
@@ -554,6 +655,9 @@ mod tests {
             size: data.len() as u64,
             keep,
             optional,
+            member: None,
+            archive_sha256: None,
+            archive_size: None,
         }
     }
 
@@ -657,7 +761,7 @@ mod tests {
         assert_eq!(previous_path(Path::new("x/viper.exe")), PathBuf::from("x/viper.previous.exe"));
     }
 
-    /// The whole path against a real https server, with a manifest signed by the release key:
+    /// The whole path against a real http(s) server, with a manifest signed by the release key:
     /// `VIPER_E2E_DIR` is a VIper folder whose `viper.exe` gets replaced, `VIPER_E2E_URL` the
     /// manifest (`CURL_CA_BUNDLE` can name the server's certificate). `VIPER_E2E_EXPECT` is `ok` or
     /// `refused`.
@@ -686,7 +790,12 @@ mod tests {
     fn snooze_is_remembered() {
         let d = tmp("snooze");
         assert_eq!(UpdateState::load(&d).snooze_until, 0);
-        UpdateState { snooze_until: 42 }.save(&d).unwrap();
+        UpdateState {
+            snooze_until: 42,
+            ..Default::default()
+        }
+        .save(&d)
+        .unwrap();
         assert_eq!(UpdateState::load(&d).snooze_until, 42);
         std::fs::write(d.join(STATE_FILE), "garbage = [").unwrap();
         assert_eq!(UpdateState::load(&d).snooze_until, 0, "a broken file just means: ask");
@@ -694,9 +803,33 @@ mod tests {
     }
 
     #[test]
+    fn the_ab_test_group_is_fixed() {
+        let d = tmp("ab");
+        let g = ab_group(&d);
+        assert_eq!(ab_group(&d), g);
+        if crate::ab::machine_id().is_none() {
+            let id = UpdateState::load(&d).ab_id;
+            assert_eq!(id.len(), 32, "the stand-in is kept");
+            UpdateState {
+                snooze_until: 9,
+                ab_id: id.clone(),
+            }
+            .save(&d)
+            .unwrap();
+            assert_eq!(UpdateState::load(&d).ab_id, id);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn a_snoozed_check_skips_without_asking() {
         let d = tmp("snoozed");
-        UpdateState { snooze_until: i64::MAX as u64 }.save(&d).unwrap();
+        UpdateState {
+            snooze_until: i64::MAX as u64,
+            ..Default::default()
+        }
+        .save(&d)
+        .unwrap();
         let opts = Options {
             manifest_url: "https://example.invalid/never-fetched".into(),
             current_exe: None,

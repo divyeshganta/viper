@@ -137,21 +137,36 @@ Both run in the launcher before the game starts, never inside the game. Both rel
 key: the public half is `keys/update.pub`, built into `viper-patch`; the private half never enters
 the repository (`docs/releasing.md`).
 
-* **Updates** (`viper_patch::update`). Each release publishes `update-v1.toml` (every file of the
-  release with its URL, size and SHA-256) and its signature `update-v1.toml.sig`. The launcher checks
-  the signature and that the version is newer than its own, downloads the files that differ from
-  what is installed, checks each against the manifest, and only then puts them in place (the
-  running program is moved aside to `<exe>.old` and restarted). The player's `viper.toml` is never
+* **Updates** (`viper_patch::update`). Each release publishes, next to the zip players download,
+  `update-v1.toml` (every file of the release with its size and SHA-256, and the zip it comes out
+  of with the zip's) and its signature `update-v1.toml.sig`. The launcher checks
+  the signature and that the version is newer than its own, downloads the zip when a file in it
+  differs from what is installed, checks the zip and each file against the manifest, self-tests the
+  new program, and only then puts them in place (the running program is moved aside to
+  `viper.previous.exe` and restarted). The player's `viper.toml` is never
   replaced, and a bundled mod the player deleted is not brought back. `[viper] update = false`
   turns it off.
+  A manifest can also list test releases for ranges of **A/B test groups** (`viper_patch::ab`):
+  each computer's group is four hex digits from a hash of its machine ID, never sent anywhere, and
+  each copy takes the newest release its group may have (`docs/releasing.md`).
 * **The store** (`viper_patch::store`). `store-v1.toml` + `store-v1.toml.sig` list mods with their URL,
   size, SHA-256 and link ABI, under a `serial` that only grows (an older index than one already
   seen is refused). `store install` downloads a mod into `mods`, after checking it against the
   index; `mods/.store.toml` records what the store installed, so only those files are ever
   updated or removed by it and a player's own DLL of the same name is never overwritten.
 
-Downloads go through the system's `curl`, https only; nothing is trusted for coming over TLS, only
-for matching the signed documents.
+Downloads go through the system's `curl`. VIper's own addresses are https, but nothing is trusted
+for how it arrived, only for matching the signed documents, so plain http works too (a mirror, a
+test server): an attacker in the middle can withhold documents, which expiry bounds, but never get
+anything installed.
+
+* **Mirrors** (`viper_patch::registry`). When the main source can't be reached, the launcher reads
+  a list of mirrors from a smart contract on Base (`contracts/StringSetPublisher.sol`) with one
+  JSON-RPC `eth_call` of `getAll()` to a public endpoint, and tries each mirror for the same file
+  names. An entry is an http(s) folder URL, or a bare IPv4 address or host name (with an optional
+  port and path), read as `http://`. Only the contract's owner can change the list, but neither the
+  contract, the endpoint nor a mirror is trusted: what a mirror serves is held to the same
+  signatures, expiry and hashes, so the list can only add places to download from.
 
 Opening `viper.exe` asks before installing a release (a task dialog: *Update VIper*, *Skip*, and
 *Don't ask me again for 7 days*, which skips the check for a week). How the updater holds up
@@ -159,7 +174,7 @@ against the usual failures of update systems:
 
 | Failure | What VIper does |
 |---|---|
-| Forged, changed or substituted documents | Ed25519 over the exact bytes, checked before parsing; `kind` and `format` checked; no fallback |
+| Forged, changed or substituted documents | Ed25519 over the exact bytes, checked before parsing; `kind` and `format` checked; no fallback; the transport (http or https) is not trusted |
 | Rollback to an old release or index | Only newer versions install; the store `serial` never goes down |
 | Freeze (an old, validly signed document served forever) | Every document `expires`; renewed and re-signed by the maintainer |
 | Endless or stalled downloads | Size cap enforced while streaming; transfers under 1 KiB/s for 30 s are dropped |
