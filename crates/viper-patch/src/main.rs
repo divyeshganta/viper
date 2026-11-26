@@ -22,7 +22,7 @@ is called) next to itself, in the current folder, in its parent folder and in th
 it finds none, it asks you to pick the file. You can also drop the game executable onto viper-patch.exe.
 
 OPTIONS:
-  -o, --out FILE       Where to write the patched executable. Default: <game>_viper.exe next to
+  -o, --out FILE       Where to write the patched executable. Default: <game>.viper next to
                        the game
   --mod DLL            The mod to link in (a cdylib built with the viper SDK for
                        x86_64-pc-windows-msvc). Default: the example trainer, if this
@@ -190,7 +190,10 @@ fn run() {
             let o = default_out(&input);
             // Only replace a file this patcher wrote.
             if o.exists() && std::fs::read(&o).map_or(true, |b| inspect(&b).is_err()) {
-                fail(format!("{} already exists and is not a VIper-patched executable; pass -o", o.display()));
+                fail(format!(
+                    "{} already exists and is not a VIper-patched executable; pass -o",
+                    o.display()
+                ));
             }
             o
         }
@@ -217,7 +220,11 @@ fn run() {
     };
     let (bytes, r) = patch(&exe, &dll, &config, &SUPPORTED).unwrap_or_else(|e| fail(e));
     std::fs::write(&out, &bytes).unwrap_or_else(|e| fail(format!("cannot write {}: {e}", out.display())));
-    println!("wrote {} ({} bytes): run this one instead of the original", out.display(), bytes.len());
+    println!(
+        "wrote {} ({} bytes): run this one instead of the original",
+        out.display(),
+        bytes.len()
+    );
     println!(
         "  mod: {}",
         mod_path

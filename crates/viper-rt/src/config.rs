@@ -316,6 +316,8 @@ impl Settings {
                 "log_file" => parse_bool(v).map(|b| s.log_file = b).is_some(),
                 "model_wait_ms" => parse_u64(v).filter(|&ms| ms <= 60_000).map(|ms| s.model_wait_ms = ms).is_some(),
                 "update" => parse_bool(v).map(|b| s.update = b).is_some(),
+                // Read by the launcher (viper.exe), not in the game: another VIctory build to run with.
+                "runtime" => true,
                 _ => {
                     bad.push(alloc::format!("unknown setting `viper.{k}`"));
                     continue;

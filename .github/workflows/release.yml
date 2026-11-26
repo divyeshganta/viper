@@ -20,7 +20,7 @@ env:
   CARGO_TERM_COLOR: always
   # Must match the rev in crates/viper-play/Cargo.toml (a public upstream commit).
   VICTORY_REPO: Marvisak/VIctory
-  VICTORY_REF: 13f91caee25f2fdf2c062be5f7a27f058e51cbca
+  VICTORY_REF: f3578e386ea0f06153445af10a698df029620aad
   # Short build paths without a user name: they end up in the binary (VIctory's source-tree check).
   CARGO_HOME: C:\vb\cargo
   CARGO_TARGET_DIR: C:\vb\target
@@ -75,37 +75,41 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           tag="${GITHUB_REF_NAME}"
           case "$tag" in v*) ;; *) tag="v$version" ;; esac
-          mkdir -p dist release-assets
+          mkdir -p release-assets
           waypoint="$(cygpath "$CARGO_TARGET_DIR")/x86_64-pc-windows-msvc/release/viper_waypoint.dll"
           [ -f "$waypoint" ] || waypoint=mods/examples/waypoint/target/x86_64-pc-windows-msvc/release/viper_waypoint.dll
-          cp "$waypoint" dist/
+          mkdir -p dist && cp "$waypoint" dist/
           vr="cargo run -q --release --locked -p viper-release --"
-          $vr update-manifest --version "$version" \
-            --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag" \
-            --out release-assets/update-v1.toml "$pkg"
+          # Installed copies fetch these themselves; players only ever download the zip. The
+          # manifest points into the zip, so the release holds no other copy of viper.exe.
+          $vr update-manifest --version "$version" --zip "$pkg.zip" \
+            --zip-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$pkg.zip" \
+            --out release-assets/update-v1.toml
           $vr store-index --source store/mods.toml --tag "$tag" --out release-assets/store-v1.toml
+          cp dist/viper_waypoint.dll release-assets/
           if [ -n "$VIPER_SIGNING_KEY" ]; then
             $vr sign release-assets/update-v1.toml release-assets/store-v1.toml
-          elif [ "${GITHUB_REF_TYPE}" = tag ]; then
-            echo "VIPER_SIGNING_KEY is not set: installed copies would refuse this release's updates" >&2
-            exit 1
           else
+            # Without the key the documents can be signed elsewhere (docs/releasing.md) and
+            # uploaded to the release afterwards; unsigned ones are never published.
             echo "VIPER_SIGNING_KEY is not set: update-v1.toml and store-v1.toml are left unsigned" >&2
           fi
-          # Every package file as its own asset (flat names), and the store mods.
-          find "$pkg" -type f -exec cp {} release-assets/ \;
-          cp dist/viper_waypoint.dll release-assets/
           ls -l release-assets
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Only the zip. The update manifests in release-assets/ are not published yet; see
-          # docs/releasing.md.
+          # The zip is the download. The signed update manifest and store index (and the store's
+          # mods) ride along for installed copies, only when signed.
+          extra=()
+          if [ -f release-assets/update-v1.toml.sig ]; then
+            extra=(release-assets/update-v1.toml release-assets/update-v1.toml.sig \
+                   release-assets/store-v1.toml release-assets/store-v1.toml.sig release-assets/viper_waypoint.dll)
+          fi
           gh release create "$GITHUB_REF_NAME" --title "VIper $GITHUB_REF_NAME" \
             --notes "## Download here 👇" \
-            "$pkg.zip"
+            "$pkg.zip" "${extra[@]}"
       - name: Keep the zip (manual runs)
         if: "!startsWith(github.ref, 'refs/tags/v')"
         uses: actions/upload-artifact@v4

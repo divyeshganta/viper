@@ -1,5 +1,5 @@
 VIper: modding framework for GTA VI (Xbox Series build 1.0.2.1, run on Windows with VIctory)
-https://github.com/blu3j4ne/viper
+https://github.com/viper-community/viper
 
 LEGAL NOTICE
   VIper contains no game code, data, executables or keys, and gives no instructions for obtaining
@@ -10,15 +10,15 @@ LEGAL NOTICE
   Grand Theft Auto and GTA are their trademarks. Provided "as is", without warranty of any kind.
 
 1. DOWNLOAD
-   viper-<version>-windows.zip from https://github.com/blu3j4ne/viper/releases (only there; it
+   viper-<version>-windows.zip from https://github.com/viper-community/viper/releases (only there; it
    has no installer and needs nothing else). Extract all of it into your game folder, so that
    viper.exe sits next to game_scarlett_master.exe.
 
 2. PLAY
    Double-click viper.exe, every time. It finds the game by its contents (or asks you to pick
-   the .exe), makes a modded copy next to it (game_scarlett_master_viper.exe; your original is
+   the .exe), makes a modded copy next to it (game_scarlett_master.viper; your original is
    never changed; the copy is remade by itself when your mods change) and starts it. The copy
-   can't be opened directly: always start with viper.exe.
+   only runs inside VIper: always start with viper.exe, not the game's own .exe.
    The first start translates the game's shaders, which takes a while.
 
    F4  trainer menu         F5  spawn vehicle     F6  give weapons
@@ -49,8 +49,9 @@ LEGAL NOTICE
 NEEDS  Windows 10 (1803 or later) or 11, x64 with an AVX2 CPU; a Direct3D 12 GPU with shader
        model 6.6 and mesh shaders; about 33 GB of RAM plus paging file and 10 GB of VRAM.
 IF IT DOESN'T START
-       - The viper.exe window, viper.log (next to the game) and
-         %LOCALAPPDATA%\victory\data\<title>\crashes.log say why.
+       - The VIper window says why. Details: %LOCALAPPDATA%\VIper\launcher.log and
+         %LOCALAPPDATA%\victory\data\<title>\crashes.log; once the game runs, viper.log
+         next to the game (the mods).
        - Error 1455: close other programs or enlarge the paging file.
        - Settings: put viper.toml next to the game to change hotkeys or trainer settings.
 After a game update: viper.exe supports build 1.0.2.1 only and tells you if yours differs.

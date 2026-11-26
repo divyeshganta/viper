@@ -24,6 +24,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+dependencies = [
+ "derive_arbitrary",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -56,6 +65,12 @@ checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
  "generic-array",
 ]
+
+[[package]]
+name = "bumpalo"
+version = "3.20.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "cc"
@@ -104,6 +119,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -148,6 +178,17 @@ checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid",
  "zeroize",
+]
+
+[[package]]
+name = "derive_arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -201,6 +242,16 @@ name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+
+[[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide",
+]
 
 [[package]]
 name = "generic-array"
@@ -285,6 +336,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
+ "simd-adler32",
 ]
 
 [[package]]
@@ -387,6 +439,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "same-file"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
+dependencies = [
+ "winapi-util",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -474,6 +535,12 @@ checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "rand_core",
 ]
+
+[[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "smallvec"
@@ -716,7 +783,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "victory-core"
 version = "0.1.0"
-source = "git+https://github.com/Marvisak/VIctory?rev=13f91caee25f2fdf2c062be5f7a27f058e51cbca#13f91caee25f2fdf2c062be5f7a27f058e51cbca"
+source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
 dependencies = [
  "anyhow",
  "serde",
@@ -728,53 +795,53 @@ dependencies = [
 [[package]]
 name = "victory-formats"
 version = "0.1.0"
-source = "git+https://github.com/Marvisak/VIctory?rev=13f91caee25f2fdf2c062be5f7a27f058e51cbca#13f91caee25f2fdf2c062be5f7a27f058e51cbca"
+source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
 
 [[package]]
 name = "victory-game"
 version = "0.1.0"
-source = "git+https://github.com/Marvisak/VIctory?rev=13f91caee25f2fdf2c062be5f7a27f058e51cbca#13f91caee25f2fdf2c062be5f7a27f058e51cbca"
+source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
 dependencies = [
  "memchr",
- "miniz_oxide",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "victory-gpu"
 version = "0.1.0"
-source = "git+https://github.com/Marvisak/VIctory?rev=13f91caee25f2fdf2c062be5f7a27f058e51cbca#13f91caee25f2fdf2c062be5f7a27f058e51cbca"
+source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
 dependencies = [
  "anyhow",
  "blake3",
- "miniz_oxide",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
  "windows",
  "windows-sys",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "victory-hle"
 version = "0.1.0"
-source = "git+https://github.com/Marvisak/VIctory?rev=13f91caee25f2fdf2c062be5f7a27f058e51cbca#13f91caee25f2fdf2c062be5f7a27f058e51cbca"
+source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
 dependencies = [
- "miniz_oxide",
  "opus-pure",
  "tracing",
  "victory-formats",
  "victory-gpu",
  "victory-loader",
  "victory-pe",
- "windows",
  "windows-sys",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "victory-loader"
 version = "0.1.0"
-source = "git+https://github.com/Marvisak/VIctory?rev=13f91caee25f2fdf2c062be5f7a27f058e51cbca#13f91caee25f2fdf2c062be5f7a27f058e51cbca"
+source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
 dependencies = [
  "anyhow",
  "blake3",
@@ -788,7 +855,7 @@ dependencies = [
 [[package]]
 name = "victory-pe"
 version = "0.1.0"
-source = "git+https://github.com/Marvisak/VIctory?rev=13f91caee25f2fdf2c062be5f7a27f058e51cbca#13f91caee25f2fdf2c062be5f7a27f058e51cbca"
+source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
 dependencies = [
  "object",
  "thiserror",
@@ -797,7 +864,7 @@ dependencies = [
 [[package]]
 name = "victory-pipeline"
 version = "0.1.0"
-source = "git+https://github.com/Marvisak/VIctory?rev=13f91caee25f2fdf2c062be5f7a27f058e51cbca#13f91caee25f2fdf2c062be5f7a27f058e51cbca"
+source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
 dependencies = [
  "anyhow",
  "blake3",
@@ -808,54 +875,63 @@ dependencies = [
 [[package]]
 name = "victory-shader"
 version = "0.1.0"
-source = "git+https://github.com/Marvisak/VIctory?rev=13f91caee25f2fdf2c062be5f7a27f058e51cbca#13f91caee25f2fdf2c062be5f7a27f058e51cbca"
+source = "git+https://github.com/LooperSalty/AnyXboxX?rev=3e258c88205db6dd0a5db30cd65ce326d7aa4b10#3e258c88205db6dd0a5db30cd65ce326d7aa4b10"
 dependencies = [
- "miniz_oxide",
  "thiserror",
  "windows",
  "windows-sys",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "viper"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "viper-rt",
 ]
 
 [[package]]
 name = "viper-layout"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "viper-patch"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ed25519-dalek",
+ "getrandom",
  "semver",
  "serde",
  "sha2",
  "toml 0.8.23",
  "viper-layout",
  "viper-rt",
+ "zip",
 ]
 
 [[package]]
 name = "viper-play"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
+ "blake3",
+ "memchr",
  "victory-core",
  "victory-game",
+ "victory-gpu",
  "victory-hle",
  "victory-loader",
  "victory-shader",
  "viper-patch",
+ "viper-rt",
+ "walkdir",
+ "windows",
+ "windows-sys",
 ]
 
 [[package]]
 name = "viper-release"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ed25519-dalek",
  "getrandom",
@@ -864,14 +940,25 @@ dependencies = [
  "toml 0.8.23",
  "viper-layout",
  "viper-patch",
+ "zip",
 ]
 
 [[package]]
 name = "viper-rt"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libm",
  "viper-layout",
+]
+
+[[package]]
+name = "walkdir"
+version = "2.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
+dependencies = [
+ "same-file",
+ "winapi-util",
 ]
 
 [[package]]
@@ -879,6 +966,15 @@ name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
+
+[[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys",
+]
 
 [[package]]
 name = "windows"
@@ -1019,3 +1115,36 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zip"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1dcb24d0152526ae49b9b96c1dcf71850ca1e0b882e4e28ed898a93c41334744"
+dependencies = [
+ "arbitrary",
+ "crc32fast",
+ "crossbeam-utils",
+ "flate2",
+ "indexmap",
+ "memchr",
+ "zopfli",
+]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+
+[[package]]
+name = "zopfli"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
+dependencies = [
+ "bumpalo",
+ "crc32fast",
+ "log",
+ "simd-adler32",
+]

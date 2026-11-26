@@ -42,8 +42,16 @@ pub fn default_config() -> Result<Config, String> {
     Ok(c)
 }
 
-/// `<dir>/<stem>_viper.exe` next to the game.
+/// `<dir>/<stem>.viper` next to the game. Not an `.exe`: the copy only runs inside VIctory, and
+/// Windows would answer a double-click on an `.exe` with "missing DLL" messages for the console
+/// parts VIctory provides.
 pub fn default_out(input: &Path) -> PathBuf {
+    let stem = input.file_stem().map_or("game".into(), |s| s.to_string_lossy());
+    input.with_file_name(format!("{stem}.viper"))
+}
+
+/// Where VIper 0.1.0 wrote the copy (`<stem>_viper.exe`); removed when VIper wrote it.
+fn old_out(input: &Path) -> PathBuf {
     let stem = input.file_stem().map_or("game".into(), |s| s.to_string_lossy());
     input.with_file_name(format!("{stem}_viper.exe"))
 }
@@ -59,15 +67,17 @@ pub fn ensure_patched(game: &Path) -> Result<PathBuf, String> {
     let (bytes, _) = patch_mods(&exe, &inputs, &SUPPORTED).map_err(|e| format!("{}: {e}", game.display()))?;
     drop(exe);
     let out = default_out(game);
+    let old = old_out(game);
+    if std::fs::read(&old).is_ok_and(|b| inspect(&b).is_ok()) {
+        let _ = std::fs::remove_file(&old);
+    }
     match std::fs::read(&out) {
         Ok(old) if old == bytes => return Ok(out),
-        Ok(old) if inspect(&old).is_err() => {
-            return Err(format!("{} exists and was not written by VIper; move it away", out.display()))
-        }
+        Ok(old) if inspect(&old).is_err() => return Err(format!("{} exists and was not written by VIper; move it away", out.display())),
         _ => {}
     }
     // Write beside it, then replace, so a failed write never leaves half a game.
-    let tmp = out.with_extension("exe.tmp");
+    let tmp = out.with_extension("viper.tmp");
     std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &out).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     Ok(out)

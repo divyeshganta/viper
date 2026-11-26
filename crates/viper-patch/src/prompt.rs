@@ -87,7 +87,6 @@ mod imp {
     extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
-        fn GetConsoleWindow() -> *mut c_void;
     }
     #[link(name = "user32")]
     extern "system" {
@@ -114,7 +113,7 @@ mod imp {
     pub fn ask(title: &str, body: &str) -> Decision {
         let caption = wide("VIper");
         let (title_w, body_w) = (wide(title), wide(body));
-        let parent = unsafe { GetConsoleWindow() };
+        let parent = crate::owner::hwnd();
         if let Some(td) = task_dialog() {
             let (update, skip) = (wide("Update VIper"), wide("Skip"));
             let check = wide(&format!("Don't ask me again for {SNOOZE_DAYS} days"));

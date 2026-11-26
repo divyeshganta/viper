@@ -19,13 +19,16 @@
 //!
 //! The input is never modified; the result is a new file.
 
+pub mod ab;
 pub mod cli;
 pub mod easy;
 pub mod fetch;
 pub mod find;
 pub mod mods;
+pub mod owner;
 pub mod pe;
 pub mod prompt;
+pub mod registry;
 pub mod signed;
 pub mod store;
 pub mod update;
@@ -320,7 +323,13 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
     let imports = resolve_imports(&pe, exe)?;
     let mut loaded = Vec::with_capacity(mods.len());
     for input in mods {
-        let named = |e: Error| if mods.len() > 1 { Error(format!("{}: {}", input.name, e.0)) } else { e };
+        let named = |e: Error| {
+            if mods.len() > 1 {
+                Error(format!("{}: {}", input.name, e.0))
+            } else {
+                e
+            }
+        };
         let m = load_mod(input.dll).map_err(named)?;
         if input.config.len() >= CONFIG_SIZE {
             return Err(named(Error(format!(

@@ -6,8 +6,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use viper_layout::game::SUPPORTED;
 use crate::check_game;
+use viper_layout::game::SUPPORTED;
 
 /// Folders to search, without duplicates: the patcher's own folder, the current one, then the
 /// patcher's parent (for a zip extracted into a subfolder of the game folder).
@@ -68,7 +68,9 @@ fn candidates(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 /// Full check of one file; `Err` says why it is not usable.
 fn check(p: &Path) -> Result<(), String> {
     let bytes = std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-    check_game(&bytes, &SUPPORTED).map(drop).map_err(|e| format!("{}: {e}", p.display()))
+    check_game(&bytes, &SUPPORTED)
+        .map(drop)
+        .map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// Finds the game, or asks for it. `Err` when there is none and the user picked nothing usable.
@@ -157,10 +159,6 @@ mod win {
     extern "system" {
         fn MessageBoxW(owner: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
     }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetConsoleWindow() -> *mut c_void;
-    }
     #[link(name = "ole32")]
     extern "system" {
         fn CoInitializeEx(reserved: *mut c_void, model: u32) -> i32;
@@ -179,7 +177,7 @@ mod win {
         let mut file = vec![0u16; 32 * 1024];
         let mut ofn = OpenFileNameW {
             struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-            owner: unsafe { GetConsoleWindow() },
+            owner: crate::owner::hwnd(),
             instance: null_mut(),
             filter: filter.as_ptr(),
             custom_filter: null_mut(),
@@ -215,7 +213,7 @@ mod win {
     pub fn alert(text: &str) {
         eprintln!("{text}");
         let (text, caption) = (wide(text), wide("VIper"));
-        unsafe { MessageBoxW(GetConsoleWindow(), text.as_ptr(), caption.as_ptr(), MB_OK_ICONWARNING) };
+        unsafe { MessageBoxW(crate::owner::hwnd(), text.as_ptr(), caption.as_ptr(), MB_OK_ICONWARNING) };
     }
 }
 
