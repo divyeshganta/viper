@@ -17,6 +17,13 @@ fn roots() -> Vec<PathBuf> {
     let parent = here.as_deref().and_then(Path::parent).map(Path::to_path_buf);
     for d in here.into_iter().chain(std::env::current_dir().ok()).chain(parent) {
         let d = plain(d.canonicalize().unwrap_or(d));
+        // Started from Windows' own folders (a shortcut whose "Start in" is System32): nothing
+        // to find there, and thousands of programs to look at.
+        // (Windows names its folder `C:\WINDOWS` or `C:\Windows`: compared without case.)
+        let windows = std::env::var("SystemRoot").map(|w| w.to_lowercase());
+        if windows.is_ok_and(|w| d.to_string_lossy().to_lowercase().starts_with(&w)) {
+            continue;
+        }
         if !roots.contains(&d) {
             roots.push(d);
         }

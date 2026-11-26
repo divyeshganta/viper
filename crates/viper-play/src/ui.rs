@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -70,7 +71,8 @@ const VICTORY_URL: &str = "https://github.com/Marvisak/VIctory";
 
 struct Shared {
     steps: Vec<(String, State)>,
-    step_labels: Vec<HWND>,
+    /// Per step: its mark (a column of its own, so the names line up) and its name.
+    step_labels: Vec<(HWND, HWND)>,
     status: HWND,
     bar: HWND,
     close: HWND,
@@ -90,13 +92,19 @@ struct Shared {
     /// Told when the window is gone.
     closed: Option<Sender<()>>,
     log: PathBuf,
-    bg: isize,
 }
 
 // SAFETY: the handles are only used on the window's thread; the rest is plain data.
 unsafe impl Send for Shared {}
 
 static STATE: OnceLock<Mutex<Shared>> = OnceLock::new();
+
+/// What label painting needs, kept outside the lock: Windows asks for label colours while this
+/// window's own code holds the lock (setting a label's text or showing a control repaints at once),
+/// on the same thread, and taking the lock again there would wait forever.
+static PAINT_BG: AtomicIsize = AtomicIsize::new(0);
+static PAINT_STATUS: AtomicIsize = AtomicIsize::new(0);
+static PAINT_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -248,8 +256,13 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
         let button_class = wide("BUTTON");
         child(static_class.as_ptr(), "VIper", 0, px(24), px(16), inner, px(32), 0, big);
         child(static_class.as_ptr(), "Getting your game ready", 0, px(24), px(46), inner, px(22), 0, normal);
-        let step_labels: Vec<HWND> = (0..n)
-            .map(|i| child(static_class.as_ptr(), "", 0x80 /* SS_NOPREFIX */, px(24), steps_top + i * px(28), inner, px(24), 0, normal))
+        let step_labels: Vec<(HWND, HWND)> = (0..n)
+            .map(|i| {
+                let y = steps_top + i * px(28);
+                let mark = child(static_class.as_ptr(), "", 0x80 /* SS_NOPREFIX */, px(24), y, px(24), px(24), 0, normal);
+                let name = child(static_class.as_ptr(), "", 0x80, px(52), y, inner - px(28), px(24), 0, normal);
+                (mark, name)
+            })
             .collect();
         let bar = child(PROGRESS_CLASSW, "", 0, px(24), bar_top, inner, px(14), 0, normal);
         SendMessageW(bar, PBM_SETRANGE32, 0, 100);
@@ -296,8 +309,10 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
             game_pid: 0,
             closed: Some(closed),
             log,
-            bg: bg as isize,
         };
+        PAINT_BG.store(bg as isize, Ordering::Relaxed);
+        PAINT_STATUS.store(status as isize, Ordering::Relaxed);
+        PAINT_FAILED.store(false, Ordering::Relaxed);
         // A second window (a problem after the first one closed) replaces the first one's state.
         if let Err(m) = STATE.set(Mutex::new(fresh)) {
             *state() = m.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -327,7 +342,7 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
 fn redraw(s: &Shared) {
     let n = s.steps.len().max(1);
     let mut done = 0;
-    for ((name, st), &label) in s.steps.iter().zip(&s.step_labels) {
+    for ((name, st), &(mark_label, name_label)) in s.steps.iter().zip(&s.step_labels) {
         let mark = match st {
             State::Todo => "\u{25CB}",    // ○
             State::Now => "\u{25B6}",     // ▶
@@ -338,9 +353,12 @@ fn redraw(s: &Shared) {
         if matches!(st, State::Done | State::Skipped) {
             done += 1;
         }
-        let text = wide(&format!("{mark}   {name}"));
-        // SAFETY: a live child window of ours.
-        unsafe { SetWindowTextW(label, text.as_ptr()) };
+        let (mark, name) = (wide(mark), wide(name));
+        // SAFETY: live child windows of ours.
+        unsafe {
+            SetWindowTextW(mark_label, mark.as_ptr());
+            SetWindowTextW(name_label, name.as_ptr());
+        }
     }
     let pos = if s.ready_since.is_some() { 100 } else { done * 100 / n };
     // SAFETY: as above.
@@ -388,6 +406,13 @@ fn game_window(pid: u32) -> Option<HWND> {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // The window gets messages while its controls are being made (the credit link asks for its
+    // colours then), before its state exists: those get the default handling. A panic here can't
+    // unwind into Windows, so it would end the program.
+    if STATE.get().is_none() {
+        // SAFETY: the default handling.
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
     match msg {
         WM_VIPER => {
             // SAFETY: posted by `Progress::post` with a boxed `Msg`.
@@ -439,6 +464,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 }
                 Msg::Fail(t) => {
                     s.failed = true;
+                    PAINT_FAILED.store(true, Ordering::Relaxed);
                     s.ready_since = None;
                     for (_, st) in s.steps.iter_mut() {
                         if *st == State::Now {
@@ -548,17 +574,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             0
         }
+        // No lock here: see PAINT_BG.
         WM_CTLCOLORSTATIC => {
-            let s = state();
             let hdc = w as HDC;
             // SAFETY: the device context Windows hands us for painting a label.
             unsafe {
                 SetBkMode(hdc, TRANSPARENT as i32);
-                if s.failed && l as HWND == s.status {
+                if PAINT_FAILED.load(Ordering::Relaxed) && l as isize == PAINT_STATUS.load(Ordering::Relaxed) {
                     SetTextColor(hdc, 0x0000_20C0); // red (BGR)
                 }
             }
-            s.bg as LRESULT
+            PAINT_BG.load(Ordering::Relaxed) as LRESULT
         }
         WM_CLOSE => {
             if state().failed {
