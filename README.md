@@ -40,6 +40,14 @@ Grand Theft Auto and GTA are their trademarks. Provided "as is", without warrant
 
 Next time, click `viper.exe` again too.
 
+## How to Use
+`F4` - Trainer Menu
+`F5` - Spawn Vehicle
+`F6` - Weapons
+`F7` - Clear Wanted Level
+`F8` - Never Wanted
+`F9`  - God Mode
+
 ## Default Mods
 1. `viper_trainer`: Spawning vehicles, invincibility, weapons, etc.
 
@@ -54,10 +62,6 @@ Be the first to make a mod and send it to us! (Look for the admins in [discord s
 Viper creates a `/mods` folder in the game folder. Any DLL you put there will be loaded as a viper mod.
 
 ## Advanced Usage
-
-**Hotkeys** (the built-in trainer): F4 menu · F5 spawn vehicle · F6 give weapons · F7 clear wanted
-level · F8 never wanted · F9 invincible.
-
 **Settings:** put a `viper.toml` next to the game (example:
 [`mods/examples/trainer/viper.toml`](mods/examples/trainer/viper.toml)). Rebind any hotkey
 (`spawn_vehicle = "Ctrl+F5"`, or `"none"`), pick the vehicle to spawn, the weapons to give, and
