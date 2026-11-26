@@ -41,7 +41,6 @@ Next time, click `viper.exe` again too.
 
 ## Default Mods
 1. `viper_trainer`: Spawning vehicles, invincibility, weapons, etc.
-2. `viper_filmmaker`: Create your own cutscenes in the game's own format.
 
 ## How to Add Mods
 Viper creates a `/mods` folder in the game folder. Any DLL you put there will be loaded as a viper mod.
