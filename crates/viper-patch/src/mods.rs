@@ -100,6 +100,16 @@ pub const BUILT_IN_FILE: &str = "viper_trainer.dll";
 /// Where the SHA-256 of the built-in mod copy VIper last put in the folder is kept.
 const BUILT_IN_STATE: &str = ".built-in.sha256";
 
+/// SHA-256 of the trainers built into released versions of viper.exe (0.1.0 to 0.1.3). Versions
+/// before 0.1.2 put the trainer in the folder without recording it in [`BUILT_IN_STATE`]; a copy
+/// matching one of these is still VIper's own, untouched, and is updated.
+const SHIPPED_BUILT_INS: &[&str] = &[
+    "c0c1bf93bd83858118392295b3a13152da94622e1b6706f1c96e0bbe5759ac6e", // 0.1.0
+    "27f4269ffbc5ee17a7df6bfd20a98d41c9b9dd64718a04fa6ae924d732bb7945", // 0.1.1
+    "085452f1d4b3a56b6b2718961e02520d32dcf380312413b70cc58341a9b8a39b", // 0.1.2
+    "c9c8e6a12d30fc265e08cf78e1672bb2a3513b027bc41eb0cc3aafd6fce286ea", // 0.1.3
+];
+
 /// Keeps `mods/viper_trainer.dll` the trainer built into this program: creates the folder with it
 /// on the first start, and after an update replaces the copy VIper put there earlier, but only
 /// while it is untouched (a trainer the player replaced or deleted is left as it is). Returns
@@ -128,7 +138,7 @@ pub fn seed(game_dir: &Path) -> Result<bool, String> {
         }
         return Ok(false);
     }
-    let ours = std::fs::read_to_string(&state).is_ok_and(|s| s.trim() == have);
+    let ours = std::fs::read_to_string(&state).is_ok_and(|s| s.trim() == have) || SHIPPED_BUILT_INS.contains(&have.as_str());
     if ours {
         return write();
     }
@@ -160,6 +170,15 @@ pub fn to_link(game_dir: &Path) -> Result<Vec<ModFile>, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn shipped_built_ins_are_sha256_hex() {
+        for h in super::SHIPPED_BUILT_INS {
+            assert_eq!(h.len(), 64, "{h}");
+            assert!(h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{h}");
+        }
+    }
+
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {

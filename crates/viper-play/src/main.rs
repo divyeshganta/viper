@@ -379,6 +379,13 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         Some(rt) => {
             let mut c = std::process::Command::new(rt);
             c.arg("run").arg(&exe).arg("--execute");
+            // A VIctory build is a console program: no console window on the player's screen
+            // (its output goes to the launcher's log).
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
             c
         }
         None => {

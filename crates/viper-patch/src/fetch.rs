@@ -70,6 +70,7 @@ fn curl_to_memory(url: &str, extra: &[&str], max: u64) -> Result<Vec<u8>, String
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .no_window()
         .spawn()
         .map_err(|e| format!("cannot run curl ({e}); it comes with Windows 10 and later"))?;
     let mut out = Vec::new();
@@ -202,5 +203,24 @@ mod tests {
         assert!(zip_member(&z, "viper.exe", 5, &sha).is_err(), "bigger than signed");
         assert!(zip_member(&z, "other.exe", 13, &sha).is_err(), "missing");
         assert!(zip_member(b"not a zip", "viper.exe", 13, &sha).is_err());
+    }
+}
+
+/// Starts a console program without a console window: VIper is a windowed program, and each `curl`
+/// would otherwise flash one up on the player's screen.
+trait NoWindow {
+    fn no_window(&mut self) -> &mut Self;
+}
+
+impl NoWindow for Command {
+    #[cfg(windows)]
+    fn no_window(&mut self) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        self.creation_flags(CREATE_NO_WINDOW)
+    }
+    #[cfg(not(windows))]
+    fn no_window(&mut self) -> &mut Self {
+        self
     }
 }
