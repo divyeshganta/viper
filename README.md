@@ -18,6 +18,8 @@ Trainers, script mods and tools, written in Rust: one `viper.exe`, double-click,
 </div>
 
 ---
+# **NEW DISCORD**
+Official VIper Discord: https://discord.gg/4hbkVNgXy
 
 ## What is Viper?
 Viper patches your game's .exe to let you add mods, and gives you a few basic mods to start with. The installer also includes an XBOX emulator, [AnyXboxX](https://github.com/LooperSalty/AnyXboxX)'s build of [VIctory](https://github.com/Marvisak/VIctory), so all you need is your game dump and viper to start playing.
