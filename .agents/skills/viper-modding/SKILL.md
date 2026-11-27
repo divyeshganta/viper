@@ -133,10 +133,38 @@ When you finish building and testing a mod for a user:
 
 1. **Export the release artifacts**:
    - Run `./build.sh <mod-dir>` to produce the clean, path-stripped release DLL at `dist/<mod>.dll`.
-   - If you created a custom launcher UI, include `<mod>.ui.html` alongside it (plus a thumbnail image if the user has one).
-2. **Tell the user how to publish it to the VIper Mod Marketplace**:
-   - Go to the **`#mod-showcase`** channel in the official VIper Discord: **`https://discord.gg/4hbkVNgXy`**
-   - Upload the exported **`.dll`** (and optional `.ui.html` + thumbnail)
-   - Attach a **short video clip** showing the mod working in-game so community members and moderators can see and verify it
-   - Include the mod's **name**, **version**, **short description**, and **source link** (if open source).
-   - Once reviewed by moderators, it is added to the VIper Mod Marketplace with versioning, automatic updates, thumbnails, and its custom launcher config UI.
+   - If you created a custom launcher UI, include `<mod>.ui.html` alongside it (plus an optional thumbnail image and demo video link).
+2. **Tell the user how to submit it directly in the VIper Launcher**:
+   - Open the **Upload Mod** tab in the VIper Launcher drawer.
+   - Fill in the mod's **name**, **version**, **description**, **author name** (plus optional social links), select the exported **`.dll`** (and optional `.ui.html`, thumbnail, and demo video link), and click **Submit Mod Suggestion**.
+   - The launcher uploads it directly to the VIper Mod Library under the **`Suggestion`** tag (hidden from regular users until moderators review and approve it, and automatically announced to moderators in Discord).
+
+---
+
+## 6. Requesting Missing VIper APIs / Features
+
+If `crates/viper` lacks a typed API you need while building a mod, **submit a structured feature request** before falling back to raw workarounds or giving up. No login or API key is required — requests are deduplicated and upvoted automatically by normalized API name.
+
+### Check existing requests first
+```sh
+curl -sS "https://viper-marketplace.viper-mods.workers.dev/api/feature-requests?status=open"
+```
+
+### Submit (or upvote) a feature request
+```sh
+curl -sS -X POST "https://viper-marketplace.viper-mods.workers.dev/api/feature-requests" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "api": "Vehicle::set_neon_color(r: u8, g: u8, b: u8) -> Result<()>",
+    "module": "vehicles",
+    "use_case": "Under-glow customization in tuning mod",
+    "mod": "viper_tuning",
+    "native_or_hint": "SET_VEHICLE_NEON_COLOUR",
+    "severity": "blocker",
+    "workaround": "None"
+  }'
+```
+
+- **Required fields**: `api` (proposed Rust method signature) and `use_case` (what the mod needs it for).
+- **Optional fields**: `module` (`vehicles`, `ped_state`, `world`, `controls`, `hud`, etc.), `mod` (your crate name), `native_or_hint` (RAGE native name, `INPUT_*` name, or struct/RVA hint if known), `severity` (`blocker`, `workaround_exists`, or `nice_to_have`), `workaround`, `agent`.
+- **Browse in browser**: `https://viper-marketplace.viper-mods.workers.dev/feature-requests`
