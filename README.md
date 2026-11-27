@@ -13,7 +13,9 @@ Trainers, script mods and tools, written in Rust: one `viper.exe`, double-click,
 [![License](https://img.shields.io/badge/license-LGPL--2.1%2B%20%2F%20PolyForm%20Strict-blue?style=for-the-badge)](#credits)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/vpjxTeAgd)
 
-**[Download](https://github.com/viper-community/viper/releases)** · **[Write a mod](docs/writing-a-mod.md)** · **[How it works](docs/architecture.md)** · **[Discord](https://discord.gg/4hbkVNgXy)**
+**[Download](https://github.com/viper-community/viper/releases)** · **[AI Agent Modding Skill](.agents/skills/viper-modding/SKILL.md)** · **[Write a mod](docs/writing-a-mod.md)** · **[How it works](docs/architecture.md)** · **[Discord](https://discord.gg/4hbkVNgXy)**
+
+> **Using a coding agent (Claude Code, Codex, Cursor, Antigravity)?** Point it at **[`.agents/skills/viper-modding/SKILL.md`](.agents/skills/viper-modding/SKILL.md)** — it documents all VIper APIs, fast iteration/reload workflow, custom launcher HTML config UIs (`window.viperMod`), modding tips, and how to export & upload mods to `#mod-showcase`.
 
 </div>
 
@@ -114,6 +116,8 @@ copy next to it (`<game>.viper`) and remakes it by itself whenever your mods cha
 | Something else | The VIper window says what went wrong. Details: `%LOCALAPPDATA%\VIper\launcher.log` (starting the game), `%LOCALAPPDATA%\victory\data\<title>\crashes.log` (the game stopping) and, once the game runs, `viper.log` next to the game (the mods). |
 
 ## How to Develop Mods
+
+> **Quick start for coding agents:** Read **[`.agents/skills/viper-modding/SKILL.md`](.agents/skills/viper-modding/SKILL.md)** first for the full API table, build/reload loop, custom launcher HTML UI (`window.viperMod`), tips, and how to export & submit mods.
 
 A mod is a small Rust crate built as a DLL. Register **actions bound to hotkeys** and act on the
 game through typed, checked handles:
