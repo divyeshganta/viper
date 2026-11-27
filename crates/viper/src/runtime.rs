@@ -267,17 +267,6 @@ pub fn queue_action(name: &[u8]) -> i32 {
 ///
 /// # Safety
 /// `link` must be the mod's exported link block; call only from the hook entry.
-/// The launcher gate at the game's entry point (see `viper_rt::sys::gate`).
-///
-/// # Safety
-/// `link` must point at the mod's own link block.
-pub unsafe fn gate(link: *const Link) {
-    link::install(link);
-    if link::is_linked() {
-        sys::gate();
-    }
-}
-
 pub unsafe fn dispatch(link: *const Link, register: fn(&mut Mod), name: &str, version: &str) {
     if BUSY.swap(true, Ordering::Acquire) {
         return; // another thread is inside, or re-entered from inside an action

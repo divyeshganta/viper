@@ -80,13 +80,6 @@ fn check(p: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// The unmodified game in `dir` (not its subfolders), without asking.
-pub fn original_in(dir: &Path) -> Option<PathBuf> {
-    let mut found = Vec::new();
-    candidates(dir, 0, &mut found);
-    found.into_iter().find(|p| check(p).is_ok())
-}
-
 /// Finds the game, or asks for it. `Err` when there is none and the user picked nothing usable.
 pub fn game() -> Result<PathBuf, String> {
     let roots = roots();

@@ -96,10 +96,6 @@ Every update is signed and checked before anything is replaced; the version it r
 copy next to it (`<game>.viper`) and remakes it by itself whenever your mods change. It isn't an
 `.exe` on purpose: it only runs inside VIper, so always start with `viper.exe`.
 
-**Starting the game another way** (your own VIctory build, a shortcut to the modded copy): keep
-`viper.exe` in the game folder. The modded copy starts it quietly in the background; once the game
-ends it installs VIper updates and picks up changes to `mods\`, so they apply on the next start.
-
 ## Troubleshoot Installation
 
 | Problem | Fix |

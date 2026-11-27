@@ -121,11 +121,7 @@ unavailable.
    writes a `jmp` to the hook entry over them, and makes the trampoline `hook_resume`. The
    trampoline repeats the handler's prologue at the same offsets, so the handler's own unwind data
    is registered for it. (The layout also supports hooking a `call`/`jmp rel32` by retargeting it.)
-7. When a mod exports `viper_gate` (every mod built with `viper::register!` since 0.1.6), moves
-   the **entry point** to a stub in `.viper`: `push rcx; push rdx; sub rsp, 0x28; call viper_gate;
-   add rsp, 0x28; pop rdx; pop rcx; jmp <original entry>`, with unwind data of its own. Only the
-   first mod's gate runs.
-8. Recomputes the PE checksum and re-reads the output to check every promise above.
+7. Recomputes the PE checksum and re-reads the output to check every promise above.
 
 The input file is never written.
 
@@ -135,14 +131,6 @@ The hook entry is a short assembly stub. It saves the argument registers (`rcx`,
 `xmm0`–`xmm3`), calls the dispatcher, restores them, and jumps to `hook_resume` (the trampoline), so
 the dispatcher runs first and the cheat-input handler then runs exactly as it would have. It has
 proper unwind data.
-
-**The launcher gate** (`viper_rt::sys::gate`) runs once, at the entry point, before the game's own
-start-up. When the game was started some other way than by `viper.exe` (neither `VIPER_LAUNCHED`
-nor VIctory's restart variable is set), it starts `viper.exe --gate "<this file>" <pid>` from the
-game's folder without a window, through the game's own `LoadLibraryExW`/`GetProcAddress` imports,
-and returns at once. That process waits for the game to end, then installs VIper updates (asking
-first) and remakes the modded copy from the original next to it and the `mods` folder, so updates
-and mod changes apply on the next start. No `viper.exe` beside the game: nothing happens.
 
 The dispatcher (`crates/viper/src/runtime.rs`):
 
@@ -211,14 +199,6 @@ Downloads go through the system's `curl`. VIper's own addresses are https, but n
 for how it arrived, only for matching the signed documents, so plain http works too (a mirror, a
 test server): an attacker in the middle can withhold documents, which expiry bounds, but never get
 anything installed.
-
-* **Mirrors** (`viper_patch::registry`). When the main source can't be reached, the launcher reads
-  a list of mirrors from a smart contract on Base (`contracts/StringSetPublisher.sol`) with one
-  JSON-RPC `eth_call` of `getAll()` to a public endpoint, and tries each mirror for the same file
-  names. An entry is an http(s) folder URL, or a bare IPv4 address or host name (with an optional
-  port and path), read as `http://`. Only the contract's owner can change the list, but neither the
-  contract, the endpoint nor a mirror is trusted: what a mirror serves is held to the same
-  signatures, expiry and hashes, so the list can only add places to download from.
 
 Opening `viper.exe` asks before installing a release (a task dialog: *Update VIper*, *Skip*, and
 *Don't ask me again for 7 days*, which skips the check for a week). How the updater holds up

@@ -2947,8 +2947,6 @@ import_slots! {
     VirtualAlloc = "api-ms-win-core-memory-l1-1-0.dll", 0x0679_3A68;
     VirtualQueryEx = "api-ms-win-core-memory-l1-1-0.dll", 0x0679_3A78;
     GetCurrentProcess = "api-ms-win-core-processthreads-l1-1-0.dll", 0x0679_34A8;
-    GetProcAddress = "api-ms-win-core-libraryloader-l1-2-0.dll", 0x0679_3530;
-    LoadLibraryExW = "api-ms-win-core-libraryloader-l1-2-0.dll", 0x0679_3540;
 }
 
 /// The optional import slots of the build with this timestamp (none for an unknown build).

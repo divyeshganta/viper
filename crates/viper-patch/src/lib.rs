@@ -28,7 +28,6 @@ pub mod mods;
 pub mod owner;
 pub mod pe;
 pub mod prompt;
-pub mod registry;
 pub mod signed;
 pub mod store;
 pub mod update;
@@ -37,7 +36,7 @@ use std::collections::BTreeSet;
 
 use pe::{align_up, dir, fail, hex, put_u16, put_u32, put_u64, u32_at, u64_at, Error, Pe, Result};
 use viper_layout::{
-    link_offsets as lo, Build, HookKind, Image, Mismatch, ABI_VERSION, CONFIG_SIZE, GATE_EXPORT, HOOK_EXPORT, IMPORTS, LINK_EXPORT, LINK_MAGIC,
+    link_offsets as lo, Build, HookKind, Image, Mismatch, ABI_VERSION, CONFIG_SIZE, HOOK_EXPORT, IMPORTS, LINK_EXPORT, LINK_MAGIC,
     SECTION_NAME,
 };
 use viper_rt::config::{Config, Settings, SECTION_KEYS};
@@ -83,23 +82,6 @@ pub struct Report {
     pub handlers_stripped: usize,
     /// `(dll, function, IAT slot RVA)` for each borrowed import.
     pub imports: Vec<(String, String, u32)>,
-    /// The entry-point stub, when a mod has a launcher gate.
-    pub gate: Option<GateStub>,
-}
-
-/// Length of the gate stub's code: `push rcx; push rdx; sub rsp,0x28; call gate; add rsp,0x28;
-/// pop rdx; pop rcx; jmp entry`.
-pub const GATE_STUB_LEN: u32 = 22;
-
-/// The stub the game's entry point was moved to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GateStub {
-    /// The stub, now the entry point.
-    pub rva: u32,
-    /// The mod's gate it calls.
-    pub gate: u32,
-    /// The original entry point it continues at.
-    pub entry: u32,
 }
 
 /// The relocated instructions of a prologue hook, followed by a `jmp rel32` back into the function.
@@ -219,8 +201,6 @@ struct ModImage {
     relocs: Vec<(u32, u16)>,
     link_rva: u32,
     hook_rva: u32,
-    /// The launcher gate, if the mod has one (mods built before it existed don't).
-    gate_rva: Option<u32>,
     pdata: (u32, u32),
 }
 
@@ -248,7 +228,6 @@ fn load_mod(dll: &[u8]) -> Result<ModImage> {
     };
     let link_rva = export(LINK_EXPORT)?;
     let hook_rva = export(HOOK_EXPORT)?;
-    let gate_rva = exports.iter().find(|(e, _)| e == GATE_EXPORT).map(|(_, r)| *r);
     let image = pe.map(dll)?;
     if u64_at(&image, link_rva as usize + lo::MAGIC)? != LINK_MAGIC {
         return fail("mod: its link block has the wrong magic");
@@ -267,7 +246,6 @@ fn load_mod(dll: &[u8]) -> Result<ModImage> {
         relocs,
         link_rva,
         hook_rva,
-        gate_rva,
         pdata,
     })
 }
@@ -514,33 +492,7 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
         }
     }
 
-    // The gate stub: the game's entry point calls the first mod's gate once, then continues at the
-    // original entry. It keeps rcx and rdx (what a loader may pass an entry point) and the stack
-    // alignment, and has unwind data of its own.
-    let tramp_end = tramp_off + trampoline.as_ref().map_or(0, Vec::len);
-    let gate = loaded
-        .iter()
-        .zip(&offsets)
-        .find_map(|(m, &o)| m.gate_rva.map(|g| s_rva + o as u32 + g))
-        .map(|target| {
-            let at = tramp_end.next_multiple_of(16) as u32;
-            let stub_rva = s_rva + at;
-            let rel = |from_end: u32, to: u32| (to as i64 - (stub_rva + from_end) as i64) as i32;
-            let mut b = vec![0x51, 0x52, 0x48, 0x83, 0xEC, 0x28, 0xE8];
-            b.extend_from_slice(&rel(11, target).to_le_bytes());
-            b.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0x5A, 0x59, 0xE9]);
-            b.extend_from_slice(&rel(22, pe.entry).to_le_bytes());
-            debug_assert_eq!(b.len(), GATE_STUB_LEN as usize);
-            b.resize(24, 0xCC);
-            // UNWIND_INFO v1: prologue 6 bytes, 3 codes (sub rsp,0x28 at 6; push rdx at 2; push rcx at 1).
-            b.extend_from_slice(&[0x01, 0x06, 0x03, 0x00, 0x06, 0x42, 0x02, 0x20, 0x01, 0x10, 0x00, 0x00]);
-            for v in [stub_rva, stub_rva + GATE_STUB_LEN, stub_rva + 24] {
-                pdata.extend_from_slice(&v.to_le_bytes());
-            }
-            (at as usize, b, GateStub { rva: stub_rva, gate: target, entry: pe.entry })
-        });
-
-    // Section contents: mod image | trampoline | gate stub | exception table | relocation table.
+    // Section contents: mod image | trampoline | exception table | relocation table.
     let mut sec = Vec::with_capacity(tramp_off + 0x1000);
     for (m, &o) in loaded.iter().zip(&offsets) {
         sec.resize(o, 0);
@@ -549,10 +501,6 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
     sec.resize(tramp_off, 0);
     if let Some(t) = &trampoline {
         sec.extend_from_slice(t);
-    }
-    if let Some((at, b, _)) = &gate {
-        sec.resize(*at, 0);
-        sec.extend_from_slice(b);
     }
     sec.resize(sec.len().next_multiple_of(16), 0);
     let pdata_off = sec.len() as u32;
@@ -622,10 +570,6 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
     }
     out[site_off + 1..site_off + 5].copy_from_slice(&rel.to_le_bytes());
 
-    if let Some((_, _, g)) = &gate {
-        put_u32(&mut out, pe.opt + 16, g.rva); // AddressOfEntryPoint
-    }
-
     let ck = pe.opt + 64;
     let sum = pe::checksum(&out, ck);
     put_u32(&mut out, ck, sum);
@@ -655,10 +599,9 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
             unwind: tramp_unwind,
         }),
         relocs_added: new_relocs.len(),
-        unwind_entries_added: unwind_added + tramp_unwind as usize + gate.is_some() as usize,
+        unwind_entries_added: unwind_added + tramp_unwind as usize,
         handlers_stripped: stripped,
         imports,
-        gate: gate.map(|(_, _, g)| g),
     };
     verify(&out, &report)?;
     Ok((out, report))
@@ -685,14 +628,6 @@ pub fn verify(out: &[u8], r: &Report) -> Result<()> {
         let back = (t.rva as i64 + t.relocated as i64 + 5 + i32::from_le_bytes(j[1..5].try_into().unwrap()) as i64) as u32;
         if j[0] != 0xE9 || back != r.hook_site + t.relocated as u32 || r.hook_resume != t.rva {
             return fail("output: the trampoline does not lead back into the hooked function");
-        }
-    }
-    if let Some(g) = r.gate {
-        let b = pe.bytes(out, g.rva, GATE_STUB_LEN as usize)?;
-        let call = (g.rva as i64 + 11 + i32::from_le_bytes(b[7..11].try_into().unwrap()) as i64) as u32;
-        let jmp = (g.rva as i64 + 22 + i32::from_le_bytes(b[18..22].try_into().unwrap()) as i64) as u32;
-        if pe.entry != g.rva || b[6] != 0xE8 || b[17] != 0xE9 || call != g.gate || jmp != g.entry {
-            return fail("output: the entry point does not run the gate stub");
         }
     }
     let relocs = pe.relocs(out)?;

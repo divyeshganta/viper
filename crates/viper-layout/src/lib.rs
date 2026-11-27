@@ -28,10 +28,6 @@ pub const ABI_VERSION: u32 = 2;
 pub const LINK_EXPORT: &str = "VIPER_LINK";
 /// Export name of the hook entry the patcher points [`game::Build::input_dispatch`] at.
 pub const HOOK_EXPORT: &str = "viper_input_hook";
-/// Export name of the launcher gate (optional: mods built before it existed lack it). When a mod
-/// has it, the patcher points the game's entry point at a stub that calls the first such mod's
-/// gate once, then continues at the original entry. `extern "C" fn()`; see `viper_rt::sys::gate`.
-pub const GATE_EXPORT: &str = "viper_gate";
 /// Export name of the function that runs one of a mod's actions by name (optional: mods built
 /// before it existed lack it). `extern "C" fn(name: *const u8, len: usize) -> i32`, see
 /// `viper::__private::queue_action` for the result codes.

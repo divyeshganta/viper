@@ -121,7 +121,7 @@ macro_rules! log {
 /// Not public API: what `register!` expands to needs these.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::runtime::{dispatch, gate, queue_action};
+    pub use crate::runtime::{dispatch, queue_action};
     pub use viper_rt as rt;
 
     pub fn on_panic(info: &core::panic::PanicInfo) -> ! {
@@ -199,14 +199,6 @@ macro_rules! register {
             link = sym VIPER_LINK,
             resume = const $crate::__private::rt::layout::link_offsets::HOOK_RESUME,
         );
-
-        /// The launcher gate: the patcher has the game's entry point call it once (see
-        /// `viper_rt::sys::gate`).
-        #[unsafe(no_mangle)]
-        pub extern "C" fn viper_gate() {
-            // SAFETY: our own link block.
-            unsafe { $crate::__private::gate(::core::ptr::addr_of!(VIPER_LINK)) }
-        }
 
         /// Runs one of this mod's actions by name, as if its hotkey had been pressed: tools that
         /// drive a mod (a console, a test harness, a host that loads mods while the game runs)

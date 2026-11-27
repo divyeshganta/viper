@@ -111,47 +111,6 @@ all copies, `0000-00ff` one in 256. Every release in a manifest needs its own ve
 Which zip a copy downloads still shows its range to whoever serves the files, so don't treat the
 group as secret, only as never reported.
 
-## Mirrors on chain
-
-If GitHub can't be reached, installed copies read a list of mirrors from a smart contract on Base
-(an Ethereum L2; a change costs well under a cent) and fetch the same files from them by name:
-`update-v1.toml`, `store-v1.toml`, their `.sig` files, the release zip and the store's mods. A
-mirror is any http(s) folder holding those files. Entries are full URLs
-(`https://dl.example.org/viper`) or a bare IPv4 address or host name with an optional port and
-path (`203.0.113.7`, `mirror.example.org:8080/viper`), which are fetched over plain `http://`;
-that is safe, since everything is checked against the release key, but https is still better.
-The contract holds at most 16 entries of up to 256 bytes each; installed copies use the first 8.
-
-The contract's owner key can only change the list, never sign a release, so it is far less
-dangerous than the release key. Still keep it out of the repository and out of CI. The contract
-is OpenZeppelin's `Ownable2Step` plus the list: handing it to another wallet takes
-`transferOwnership(new)` from the owner and then `acceptOwnership()` from the new wallet, so a
-mistyped address can't take it over, and `renounceOwnership` is disabled so it can't end up
-ownerless. It is compiled with solc 0.8.24, optimizer on (200 runs), EVM version `cancun`; use the
-same settings to verify its source on Basescan.
-
-Setting it up, once:
-
-1. Make a wallet (Rabby or MetaMask), save its seed phrase, and send it about $1 of ETH on Base.
-2. In [Remix](https://remix.ethereum.org), open `contracts/StringSetPublisher.sol`, compile it, and
-   deploy it with *Injected Provider* while the wallet is on Base. Copy the contract address.
-3. Set `REGISTRY_ADDRESS` in `crates/viper-patch/src/registry.rs` to it and ship a release; only
-   releases with the address built in use the mirrors.
-
-Changing the list (`pip install web3`):
-
-```sh
-export VIPER_REGISTRY=0x...   # the contract
-python3 contracts/publish_mirrors.py show
-VIPER_REGISTRY_KEY=0x... python3 contracts/publish_mirrors.py set https://dl.example.org/viper 203.0.113.7
-```
-
-`set` replaces the whole list. Keep every mirror in step with the latest release: copy all the
-files of the release there (renewed documents included) when you publish it.
-
-For testing, `VIPER_REGISTRY` also overrides the built-in address on a player's copy (`off` turns
-mirrors off), and `VIPER_REGISTRY_RPC` names the Base endpoint to read through.
-
 ## Withdrawing a mod
 
 If a listed mod turns out to be malicious or badly broken, remove its entry and add its SHA-256 to

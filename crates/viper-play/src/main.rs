@@ -102,16 +102,6 @@ const WARM_ARG: &str = "--warm";
 #[cfg_attr(not(windows), allow(dead_code))]
 const WARM_PSO_ARG: &str = "--warm-pso";
 
-/// Internal: `viper --gate <modded copy> [<pid>]`, started by the launcher gate inside a game that
-/// was started without this program (see `viper_rt::sys::gate`). No window: waits for that game to
-/// end, then installs updates (asking first, as always) and remakes the modded copy, so both apply
-/// on the next start.
-#[cfg_attr(not(windows), allow(dead_code))]
-const GATE_ARG: &str = "--gate";
-
-/// Set for the game this program starts, so that its launcher gate does nothing.
-const LAUNCHED_ENV: &str = "VIPER_LAUNCHED";
-
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Asked by the updater before it installs this program: can it start and update itself?
@@ -155,10 +145,6 @@ fn main() {
                 1
             }
         });
-    }
-    #[cfg(windows)]
-    if first == GATE_ARG {
-        exit(gate(&args));
     }
     if first == PLAY_ARG {
         let Some(exe) = args.get(1) else {
@@ -440,7 +426,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             c
         }
     };
-    cmd.args(game_args).current_dir(&game_dir).env(LAUNCHED_ENV, "1");
+    cmd.args(game_args).current_dir(&game_dir);
     // VIctory's step-by-step messages fill gigabytes over a session: warnings and errors only,
     // unless the player asks for more (VICTORY_LOG=info).
     if std::env::var_os("VICTORY_LOG").is_none() && std::env::var_os("RUST_LOG").is_none() {
@@ -577,56 +563,6 @@ fn warm_up(game_dir: &std::path::Path, r: &dyn Report) {
         }
         Ok(s) => println!("warm-up stopped (code {:?}); the game translates the rest while it plays", s.code()),
         Err(e) => println!("warm-up lost: {e}"),
-    }
-}
-
-/// `--gate <modded copy> [<pid>]`: see [`GATE_ARG`].
-#[cfg(windows)]
-fn gate(args: &[OsString]) -> i32 {
-    // One log with the launcher's, appended to (the game's own start rotated nothing).
-    // SAFETY: before any other thread starts.
-    unsafe { std::env::set_var("VIPER_LOG_OWNED", "1") };
-    ui::log_to_file();
-    let Some(copy) = args.get(1).map(PathBuf::from) else {
-        return 2;
-    };
-    let pid = args.get(2).and_then(|a| a.to_str()).and_then(|p| p.parse::<u32>().ok());
-    ui::log_line(&format!("gate: {} started without viper.exe (pid {pid:?})", copy.display()));
-    if let Some(pid) = pid {
-        wait_for_process(pid);
-        ui::log_line("gate: the game ended");
-    }
-    // The update hands over to the new program with the same arguments (without the pid there is
-    // nothing to wait for any more).
-    let again: Vec<OsString> = args.iter().take(2).cloned().collect();
-    match update(&again) {
-        Ok(Some(code)) => return code,
-        Ok(None) => {}
-        Err(e) => ui::log_line(&format!("gate: {e}")),
-    }
-    match viper_patch::easy::refresh_copy(&copy) {
-        Ok(true) => ui::log_line(&format!("gate: remade {} for the next start", copy.display())),
-        Ok(false) => ui::log_line("gate: the modded copy is up to date"),
-        Err(e) => {
-            ui::log_line(&format!("gate: {e}"));
-            return 1;
-        }
-    }
-    0
-}
-
-/// Returns when process `pid` has ended (at once if it can't be opened).
-#[cfg(windows)]
-fn wait_for_process(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
-    // SAFETY: plain handle use; closed once.
-    unsafe {
-        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if !h.is_null() {
-            WaitForSingleObject(h, INFINITE);
-            CloseHandle(h);
-        }
     }
 }
 

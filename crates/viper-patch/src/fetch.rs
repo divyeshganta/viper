@@ -17,39 +17,11 @@ pub fn get(url: &str, max: u64) -> Result<Vec<u8>, String> {
     curl_to_memory(url, &[], max)
 }
 
-/// POSTs the JSON `body` to `url` (a JSON-RPC call) and returns the answer, at most `max` bytes.
-pub fn post_json(url: &str, body: &str, max: u64) -> Result<Vec<u8>, String> {
-    curl_to_memory(
-        url,
-        &["--header", "Content-Type: application/json", "--data-raw", body, "--max-time", "30"],
-        max,
-    )
-}
-
-/// Downloads the first of `urls` that answers (see [`get`]).
-pub fn get_any(urls: &[String], max: u64) -> Result<Vec<u8>, String> {
-    first_ok(urls, |u| get(u, max))
-}
-
-/// Downloads the first of `urls` that delivers exactly the signed file (see [`get_checked`]).
-pub fn get_checked_any(urls: &[String], size: u64, sha256: &str) -> Result<Vec<u8>, String> {
-    first_ok(urls, |u| get_checked(u, size, sha256))
-}
-
-/// `f` of each of `urls` until one succeeds; otherwise every error.
-pub fn first_ok<T>(urls: &[String], mut f: impl FnMut(&str) -> Result<T, String>) -> Result<T, String> {
-    let mut errors = Vec::new();
-    for u in urls {
-        match f(u) {
-            Ok(v) => return Ok(v),
-            Err(e) => errors.push(e),
-        }
-    }
-    Err(if errors.is_empty() {
-        "nowhere to download from".into()
-    } else {
-        errors.join("; ")
-    })
+/// Downloads a signed document at `url` and its `.sig` file next to it.
+pub fn get_signed(url: &str, max_doc: u64, max_sig: u64) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let doc = get(url, max_doc)?;
+    let sig = get(&format!("{url}.sig"), max_sig)?;
+    Ok((doc, sig))
 }
 
 fn curl_to_memory(url: &str, extra: &[&str], max: u64) -> Result<Vec<u8>, String> {

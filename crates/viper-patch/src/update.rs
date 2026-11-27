@@ -42,7 +42,6 @@ use viper_layout::ABI_VERSION;
 use viper_rt::config::{Config, Settings};
 
 use crate::fetch;
-use crate::registry;
 use crate::signed::{self, sha256_hex, FileEntry, MAX_DOC, PLATFORM};
 use crate::store;
 
@@ -52,8 +51,7 @@ pub const RELEASES_URL: &str = "https://github.com/viper-community/viper/release
 pub const MANIFEST_FILE: &str = "update-v1.toml";
 /// Points the updater and the store at another http(s) folder holding `update-v1.toml`,
 /// `store-v1.toml` and their signatures (a mirror, or a test server). They must still be signed
-/// with a release key, so this can't make the updater install anything else. When the source
-/// can't be reached, the mirrors listed on chain are tried (see [`crate::registry`]).
+/// with a release key, so this can't make the updater install anything else.
 pub const SOURCE_ENV: &str = "VIPER_UPDATE_SOURCE";
 
 /// The folder the signed documents come from: [`SOURCE_ENV`] if set to an http(s) URL, else
@@ -278,7 +276,7 @@ fn run(dir: &Path, opts: &Options, ask: bool) -> Result<Outcome, String> {
         return Ok(Outcome::Skipped);
     }
     log("VIper: checking for updates");
-    let (doc, sig) = match registry::get_signed(&opts.manifest_url, MAX_DOC, 4096, log) {
+    let (doc, sig) = match fetch::get_signed(&opts.manifest_url, MAX_DOC, 4096) {
         Ok(d) => d,
         // The release has no manifest (an early release, or one published before its documents
         // were signed): nothing to update to, which is not an error.
@@ -416,7 +414,7 @@ fn install(dir: &Path, files: &[FileEntry], version: &str, opts: &Options) -> Re
                 if !zips.iter().any(|(u, _)| *u == f.url) {
                     let name = f.url.rsplit('/').next().unwrap_or(&f.url);
                     log(&format!("  downloading {name} ({} KiB)", zsize.div_ceil(1024)));
-                    zips.push((f.url.clone(), registry::get_checked(&f.url, zsize, zsha, log)?));
+                    zips.push((f.url.clone(), fetch::get_checked(&f.url, zsize, zsha)?));
                 }
                 let zip = &zips.iter().find(|(u, _)| *u == f.url).expect("just added").1;
                 fetch::zip_member(zip, member, f.size, &f.sha256)?
@@ -424,7 +422,7 @@ fn install(dir: &Path, files: &[FileEntry], version: &str, opts: &Options) -> Re
             (Some(_), _, _) => return Err(format!("{}: comes from a zip with no checksum", f.path)),
             _ => {
                 log(&format!("  downloading {} ({} KiB)", f.path, f.size.div_ceil(1024)));
-                registry::get_checked(&f.url, f.size, &f.sha256, log)?
+                fetch::get_checked(&f.url, f.size, &f.sha256)?
             }
         };
         got.push((dir.join(&f.path), data));

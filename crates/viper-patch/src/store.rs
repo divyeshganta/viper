@@ -81,9 +81,8 @@ impl State {
 }
 
 /// Downloads and checks the index, and records its serial.
-/// Falls back to the on-chain mirrors (see [`crate::registry`]) when `url` can't be reached.
-pub fn fetch_index(url: &str, state: &mut State, log: fn(&str)) -> Result<StoreIndex, String> {
-    let (doc, sig) = crate::registry::get_signed(url, MAX_DOC, 1024, log)?;
+pub fn fetch_index(url: &str, state: &mut State, _log: fn(&str)) -> Result<StoreIndex, String> {
+    let (doc, sig) = crate::fetch::get_signed(url, MAX_DOC, 1024)?;
     accept_index(&doc, &sig, &signed::release_keys(), signed::now(), state)
 }
 
@@ -173,11 +172,11 @@ pub fn matches(m: &StoreMod, query: &str) -> bool {
         .any(|s| s.to_lowercase().contains(&q))
 }
 
-fn download(m: &StoreMod, log: fn(&str)) -> Result<Vec<u8>, String> {
+fn download(m: &StoreMod, _log: fn(&str)) -> Result<Vec<u8>, String> {
     if m.size > MAX_MOD {
         return Err(format!("{}: {} bytes is more than a mod may be", m.id, m.size));
     }
-    crate::registry::get_checked(&m.url, m.size, &m.sha256, log)
+    crate::fetch::get_checked(&m.url, m.size, &m.sha256)
 }
 
 /// Installs (or updates) mod `id` from the index into `mods/`. Returns the installed version.
