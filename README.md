@@ -13,7 +13,7 @@ Trainers, script mods and tools, written in Rust: one `viper.exe`, double-click,
 [![License](https://img.shields.io/badge/license-LGPL--2.1%2B%20%2F%20PolyForm%20Strict-blue?style=for-the-badge)](#credits)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/vpjxTeAgd)
 
-**[Download](https://github.com/viper-community/viper/releases)** · **[Write a mod](docs/writing-a-mod.md)** · **[How it works](docs/architecture.md)** · **[Discord](https://discord.gg/vpjxTeAgd)**
+**[Download](https://github.com/viper-community/viper/releases)** · **[Write a mod](docs/writing-a-mod.md)** · **[How it works](docs/architecture.md)** · **[Discord](https://discord.gg/4hbkVNgXy)**
 
 </div>
 
