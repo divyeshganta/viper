@@ -199,8 +199,12 @@ Every game address VIper uses is checked against the supported executable by sho
 signatures; a mismatch is a refusal, never a guess. Pull requests should keep that rule, come with
 tests, and add an example when they add a feature.
 
-## Credits
+## Contributions & Credits
 
+### Contributors
+- [**@divyeshganta**](https://github.com/divyeshganta) ([PR #2](https://github.com/viper-community/viper/pull/2)) — Reworked the example trainer with multi-tick vehicle spawning (physics settle before repair/engine-on/seating), categorized vehicle and weapon menus with slot-aware weapon equipping, safer character switching (post-switch ped verification, alpha reset, and nearest visible ped), collision-warmed teleports with 8 persistent saved spots, and a reorganized menu layout.
+
+### Credits
 The game runs on [**VIctory**](https://github.com/Marvisak/VIctory) by Marvisak and its
 contributors, as built by [**AnyXboxX**](https://github.com/LooperSalty/AnyXboxX) (LooperSalty),
 which gathers fixes from [fxceless/victory-fork](https://github.com/fxceless/victory-fork) and
