@@ -113,17 +113,19 @@ Every mod can define its own HTML configuration page that renders inside the VIp
 
 ## 4. Practical Modding Tips
 
-1. **Never panic**: Mods compile with `panic = "abort"`. A panic logs to `viper.log` and terminates the entire game. Always return `viper::Result<()>` and propagate errors with `?`.
-2. **Expect `Error::ModelStreaming`**: Models stream asynchronously in GTA VI. If `spawn_vehicle`, `spawn_ped`, or model swap returns `Error::ModelStreaming`, return it directly from your action — VIper automatically retries the action once streaming finishes. Never spin-wait!
-3. **Always `#![no_std]`**: Use `core::*` and `alloc::*` (`alloc::string::String`, `alloc::vec::Vec`, `alloc::format!`). Do not pull in `std`-only crates.
-4. **Default global overrides to OFF or togglable**: If your mod alters all peds, weather, or physics (e.g. character swaps), default it to `enabled = false` or behind a clear menu toggle so installing the mod doesn't hijack a player's game unexpectedly.
-5. **Respect player controls**: Only intercept navigation keys inside `MenuHandler` while the menu is open; never swallow `WASD` or mouse input during normal gameplay.
-6. **Check all 3 log files when debugging**:
+1. **Never bind actions to `Key::F1`**: VIctory reserves `F1` for its built-in in-game settings overlay and intercepts the keypress before the game or VIper receives it. Use `F3`–`F12`, numpad keys, or modifier chords (`Chord::new(Key::F4).shift()`) instead.
+2. **Never panic**: Mods compile with `panic = "abort"`. A panic logs to `viper.log` and terminates the entire game. Always return `viper::Result<()>` and propagate errors with `?`.
+3. **Expect `Error::ModelStreaming`**: Models stream asynchronously in GTA VI. If `spawn_vehicle`, `spawn_ped`, or model swap returns `Error::ModelStreaming`, return it directly from your action — VIper automatically retries the action once streaming finishes. Never spin-wait!
+4. **Always `#![no_std]`**: Use `core::*` and `alloc::*` (`alloc::string::String`, `alloc::vec::Vec`, `alloc::format!`). Do not pull in `std`-only crates.
+5. **Default global overrides to OFF or togglable**: If your mod alters all peds, weather, or physics (e.g. character swaps), default it to `enabled = false` or behind a clear menu toggle so installing the mod doesn't hijack a player's game unexpectedly.
+6. **Respect player controls**: Only intercept navigation keys inside `MenuHandler` while the menu is open; never swallow `WASD` or mouse input during normal gameplay.
+7. **Check all 3 log files when debugging**:
    - `<game>/viper.log` — mod registration, `viper::log!`, panics, and action errors.
    - `%LOCALAPPDATA%\VIper\launcher.log` — launcher steps, GPU selection, and VIctory runtime output.
    - `%LOCALAPPDATA%\victory\data\<title>\crashes.log` — emulator crash reports.
-7. **Keep binaries clean**: Always export release DLLs via `./build.sh <mod-dir>` so no local `/Users/...` or `C:\Users\...` paths leak into the `.dll`.
-8. **Avoid naming collisions**: Name your crate `viper_<your_mod>` (producing `viper_<your_mod>.dll`) and use lower-case snake_case action names (`a-z`, `0-9`, `_`).
+8. **Keep binaries clean**: Always export release DLLs via `./build.sh <mod-dir>` so no local home-directory paths leak into the `.dll`.
+9. **Avoid naming collisions**: Name your crate `viper_<your_mod>` (producing `viper_<your_mod>.dll`) and use lower-case snake_case action names (`a-z`, `0-9`, `_`).
+10. **Never guess GTA V timecycle tag names**: When using `DataFileKind::TimecycleModifiers` + `g.set_timecycle_modifier(...)`, GTA VI has its own variable names (unknown XML tags are silently ignored!). For example, vignette is `postfx_vignette_intensity` (NOT `postfx_vignetting_intensity`), and DoF uses a physical camera lens model (`postfx_dof_override_fnumber_blend`, `postfx_dof_fnumber`, `postfx_dof_max_plane_coc`, `postfx_ptfx_dof` — NOT `postfx_dof_blur_near/mid/far`). Read [`references/timecycle-variables.md`](references/timecycle-variables.md) before writing any timecycle XML.
 
 ---
 

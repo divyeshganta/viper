@@ -102,6 +102,9 @@ m.unbound_action("rare_thing", |g| { ... });                        // the playe
 
 * Names are lower-case letters, digits and `_`. They identify the action in `viper.log` and in
   the config file.
+* **Do not bind actions to `Key::F1`**: VIctory reserves `F1` for its built-in in-game settings
+  overlay and intercepts the keypress before the game or VIper receives it. Use `F3`–`F12`, numpad
+  keys, or modifier chords (`Chord::new(Key::F4).shift()`) instead.
 * A closure may capture and mutate its own state (`FnMut`); actions always run on one thread, inside the hook.
 * An action returns `viper::Result<()>`. Errors are logged with the action's name.
 * Actions must not panic: a panic is logged and ends the game process.
@@ -455,7 +458,52 @@ it starts (most vehicle, weapon and ped tables) isn't re-read later, so `DataFil
 the kinds whose loaders take a file at any time (timecycle modifiers for now). Unloading takes out
 every definition the file names, so give yours names of your own. The game's own mount prefixes
 (`common:/`, `platform:/`, ...) can't be unmounted. The example mod `mods/examples/filters` loads
-two screen filters this way.
+screen filters this way.
+
+### Timecycle modifier XML format and verified GTA VI tags
+
+GTA VI uses `<timecycle_modifier_data version="1.000000">` with `<modifier>` blocks whose child
+elements are `<variable_name>value 0.000000</variable_name>` (two floats: the target value and an
+optional blend/range parameter, `0.000000` for standard overrides). Unknown tag names are silently
+ignored — **do not guess GTA V tag names** (for example, `postfx_vignetting_intensity` and
+`postfx_dof_blur_near/mid/far` do **not** exist in GTA VI).
+
+Use `groupApplyTag="final"` (used by the game's own post-FX / calibration / cheat filters) or
+`groupApplyTag="animpostfx"`, with `localApplyIndex="0"` and `userFlags="0"`.
+
+Common verified GTA VI post-processing tags (from `common.rpf`):
+
+| Category | Verified GTA VI tags | Notes / disable value |
+|---|---|---|
+| **Vignette** | `postfx_vignette_intensity`, `postfx_vignette_inner_radius`, `postfx_vignette_outer_radius`, `postfx_vignette_axis_scale_x`, `postfx_vignette_axis_scale_y`, `postfx_vignette_tint_r/g/b`, `postfx_vignette_bloom_intensity` | Set `postfx_vignette_intensity` to `0.000000 0.000000` to disable vignette. |
+| **Depth of Field (DoF)** | `postfx_dof_fnumber`, `postfx_dof_focal_length`, `postfx_dof_focus_distance`, `postfx_dof_focus_distance_bias`, `postfx_dof_override_fnumber_blend`, `postfx_dof_override_focal_length_blend`, `postfx_dof_override_focus_distance_blend`, `postfx_dof_max_plane_coc`, `postfx_dof_max_plane_start_dist`, `postfx_dof_max_plane_end_dist`, `postfx_ptfx_dof` | GTA VI uses a physical camera lens model (there is no `postfx_dof_enable` boolean). To suppress DoF blur, set `postfx_dof_override_fnumber_blend` to `1.0` with a high `postfx_dof_fnumber` (e.g. `64.0`, default is `8.0`; lower = stronger bokeh), cap CoC with `postfx_dof_max_plane_coc` = `0.0` (`start_dist` `0.0`, `end_dist` `10000.0`), and set `postfx_ptfx_dof` = `0.0`. |
+| **Exposure & contrast** | `postfx_exposure`, `postfx_exposure_tweak`, `postfx_exposure_min`, `postfx_exposure_max`, `postfx_contrast_amount`, `postfx_local_exposure_dt_contrast`, `postfx_local_exposure_enabled` | `postfx_exposure` shifts EV (e.g. `-0.75` darker, `+1.0` brighter). |
+| **Color & saturation** | `postfx_desaturation`, `postfx_vibrancy_amount`, `postfx_color_grading_enabled`, `postfx_white_balance_dst_color_temp` | `postfx_desaturation`: `0.0` = full color, `1.0` = grayscale. |
+| **Bloom & lens flares** | `postfx_intensity_bloom`, `postfx_lens_flares_intensity` | `0.0` disables bloom / lens flares. |
+| **Film grain (noise)** | `postfx_noise`, `postfx_noise_size` | `postfx_noise` = `0.0` disables film grain. |
+| **Chromatic aberration** | `chrom_aberration_coeff`, `chrom_aberration_coeff2` | `0.0` disables chromatic aberration. |
+| **Lens distortion** | `lens_dist_coeff`, `lens_dist_cube_coeff` | `0.0` disables barrel/pincushion distortion. |
+| **Motion blur** | `postfx_motionblurlength`, `postfx_motionblur_strength_scale` | `postfx_motionblurlength` = `0.0` disables timecycle motion blur. |
+
+Example modifier disabling vignette, DoF, film grain, and chromatic aberration:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<timecycle_modifier_data version="1.000000">
+  <modifier name="mymod_clean_view" description="" groupApplyTag="final" localApplyIndex="0" userFlags="0">
+    <postfx_vignette_intensity>0.000000 0.000000</postfx_vignette_intensity>
+    <postfx_dof_override_fnumber_blend>1.000000 0.000000</postfx_dof_override_fnumber_blend>
+    <postfx_dof_fnumber>64.000000 0.000000</postfx_dof_fnumber>
+    <postfx_dof_max_plane_coc>0.000000 0.000000</postfx_dof_max_plane_coc>
+    <postfx_dof_max_plane_start_dist>0.000000 0.000000</postfx_dof_max_plane_start_dist>
+    <postfx_dof_max_plane_end_dist>10000.000000 0.000000</postfx_dof_max_plane_end_dist>
+    <postfx_ptfx_dof>0.000000 0.000000</postfx_ptfx_dof>
+    <postfx_noise>0.000000 0.000000</postfx_noise>
+    <chrom_aberration_coeff>0.000000 0.000000</chrom_aberration_coeff>
+    <chrom_aberration_coeff2>0.000000 0.000000</chrom_aberration_coeff2>
+  </modifier>
+</timecycle_modifier_data>
+```
 
 ## Textures
 

@@ -1,7 +1,8 @@
 //! Example VIper mod: screen filters of its own. The filters are timecycle modifiers, defined in
 //! `filters.xml` (the game's own modifier format) and loaded into the game as data, the way the
-//! game loads its own files. F3 cycles noir, dusk, off; Shift+F3 reloads `filters.xml` from
-//! `mods\filters\` in the game folder, if there is one (edit it while the game runs).
+//! game loads its own files. F3 cycles noir, dusk, clean (no vignette / DoF / grain / CA), off;
+//! Shift+F3 reloads `filters.xml` from `mods\filters\` in the game folder, if there is one (edit
+//! it while the game runs).
 
 #![no_std]
 
@@ -12,7 +13,7 @@ use core::cell::Cell;
 use viper::{DataFile, DataFileKind, Game, Key, Mod, Result};
 
 static BUILT_IN: &[u8] = include_bytes!("filters.xml");
-const FILTERS: [&str; 2] = ["viper_filters_noir", "viper_filters_dusk"];
+const FILTERS: [&str; 3] = ["viper_filters_noir", "viper_filters_dusk", "viper_filters_clean"];
 
 struct State {
     next: Cell<usize>,
