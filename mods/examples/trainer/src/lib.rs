@@ -1,12 +1,19 @@
 //! VIper Pro Trainer v2.
 //!
 //! Categorised menu (F4): Player, Vehicles, Weapons, Character, Teleport, World,
-//! Inspector & Tools. Navigation: arrows/numpad or W/S (move), A/D (page), Enter,
-//! Escape/Backspace. Controller plays the title; keyboard/mouse are reserved for the
-//! menu (set `GAME KBM: OFF` in Game Master).
+//! Debug. Navigation: arrows or numpad (move), PageUp/PageDown (page), Enter,
+//! Escape/Backspace.
 //!
 //! Hotkeys: F4 menu, F5 spawn vehicle, F6 give weapons, F7 clear wanted,
 //! F8 never wanted, F9 invincible, F10 companion, F11 prop, F12 inspect, Shift+F12 look.
+//!
+//! Settings (`[mod]` in viper.toml):
+//! * `vehicle`: vehicle to spawn with F5, by display name or 64-bit model hash.
+//!   Default: nearest vehicle, or the first loadable vehicle-cheat model.
+//! * `companion` / `prop`: 64-bit ped/object model hashes for F10 / F11.
+//!   Default: nearest ped (or player) / nearest prop.
+//! * `weapons`: comma-separated weapon names or 32-bit hashes for F6; `ammo` (default 250).
+//!   Default: equips the first pistol.
 //!
 //! Every native/API used here is verified in this repository. Unverified natives
 //! (SET_ENTITY_VISIBLE, collision/freeze/undriveable/doors-locked) are NOT invented;
@@ -18,20 +25,24 @@
 extern crate alloc;
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use viper::menu::{Event, Menu, MenuHandler, Page, Row};
-use viper::{
-    catalog, CriminalStatus, DamageType, Error, Game, Key, Mod, Model,
-    RelationshipLevel, Result, TaskId, Vec3, VehicleModel, Weapon, WeaponModel,
-};
-use viper::vehicle::CHEAT_TABLE;
 use viper::commands;
+use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::vehicle::CHEAT_TABLE;
+use viper::{
+    catalog, CriminalStatus, DamageType, Error, Game, Key, Mod, Model, RelationshipLevel, Result,
+    ScriptHandle, TaskId, Vec3, VehicleModel, Weapon, WeaponModel,
+};
 
 const SPAWN_DISTANCE_M: f32 = 6.0;
 const COMPANION_DISTANCE_M: f32 = 3.0;
 const PROP_DISTANCE_M: f32 = 2.0;
+const COPY_RADIUS_M: f32 = 80.0;
 const MENU_AMMO: u32 = 250;
 const CLEAR_RADIUS: f32 = 60.0;
 const INSPECT_RADIUS: f32 = 60.0;
@@ -40,7 +51,6 @@ const FAST_RUN: f32 = 1.5;
 const POWER_PERCENT: f32 = 50.0;
 const BOOST_SPEED: f32 = 50.0;
 const MODEL_WAIT_MS: u64 = 6000;
-const COLLISION_WAIT_MS: u64 = 4000;
 
 // Verified character model hashes (from the upstream trainer example and player_ped docs).
 const JASON: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
@@ -81,24 +91,67 @@ viper::register!(register);
 fn register(m: &mut Mod) {
     m.author("VIper").description("Pro trainer: vehicles, weapons, character, teleport, world, tools");
 
-    m.action("spawn_vehicle", Key::F5, |g| {
-        let model = configured_vehicle(g);
-        spawn_vehicle(g, model, false)
+    let configured_vehicle: Option<Choice> = m.setting("vehicle").map(|v| {
+        let v = v.trim();
+        match parse_hash(v) {
+            Some(h) => Choice::Hash(h),
+            None => Choice::Name(v.into()),
+        }
+    });
+    let configured_weapons: Vec<Weapon> = match m.setting("weapons") {
+        Some(list) => list
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|w| match w.strip_prefix("0x").or_else(|| w.strip_prefix("0X")).map(|h| u32::from_str_radix(&h.replace('_', ""), 16)) {
+                Some(Ok(hash)) => Weapon::from_hash(hash),
+                _ => Weapon::from_name(w),
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let ammo = m.setting_u64("ammo").map_or(MENU_AMMO, |a| a.min(9999) as u32);
+    let configured_companion = m.setting("companion").and_then(parse_hash);
+    let configured_prop = m.setting("prop").and_then(parse_hash);
+
+    m.action("spawn_vehicle", Key::F5, move |g| {
+        let me = g.player()?;
+        if me.vehicle()?.is_some() {
+            return Err(Error::Refused("get out of the current vehicle first"));
+        }
+        let model = match &configured_vehicle {
+            Some(Choice::Hash(m)) => *m,
+            Some(Choice::Name(name)) => match g.find_vehicle_models(name).first() {
+                Some(v) => v.model,
+                None => return Err(Error::NotFound),
+            },
+            None => nearest_vehicle_model(g)?,
+        };
+        spawn_vehicle(g, model, true)
     });
 
-    m.action("give_weapons", Key::F6, |g| {
+    m.action("give_weapons", Key::F6, move |g| {
+        if !configured_weapons.is_empty() {
+            let me = g.player()?;
+            // The last weapon given is the one drawn, so give the first one last.
+            for w in configured_weapons.iter().rev() {
+                me.give_weapon(*w, ammo)?;
+            }
+            let _ = g.notify("Weapons given");
+            return Ok(());
+        }
         let all = g.weapons();
         let pick = all
             .iter()
             .find(|w| weapon_group_index(&w.group) == 1)
             .or_else(|| all.first())
             .ok_or(Error::NotFound)?;
-        equip_weapon(g, pick.weapon, pick.label())
+        equip_weapon(g, pick.weapon, pick.label(), ammo)
     });
 
     m.action("clear_wanted", Key::F7, |g| {
         g.player()?.clear_wanted_level()?;
-        g.notify("Wanted level cleared");
+        let _ = g.notify("Wanted level cleared");
         Ok(())
     });
 
@@ -107,7 +160,7 @@ fn register(m: &mut Mod) {
         let on = !me.is_invincible()?;
         me.set_invincible(on)?;
         viper::log!("invincible: {}", on);
-        g.notify(if on { "Invincible ON" } else { "Invincible OFF" });
+        let _ = g.notify(if on { "Invincible ON" } else { "Invincible OFF" });
         Ok(())
     });
 
@@ -116,19 +169,22 @@ fn register(m: &mut Mod) {
         let on = !never_wanted_state();
         me.never_wanted(on)?;
         set_never_wanted_state(on);
-        g.notify(if on { "Never wanted ON" } else { "Never wanted OFF" });
+        let _ = g.notify(if on { "Never wanted ON" } else { "Never wanted OFF" });
         Ok(())
     });
 
-    m.action("spawn_companion", Key::F10, |g| {
+    m.action("spawn_companion", Key::F10, move |g| {
         let me = g.player()?;
         let at = me.ahead(COMPANION_DISTANCE_M)?;
-        let model = g
-            .peds_near(at, 20.0)
-            .first()
-            .and_then(|p| p.model().ok())
-            .or_else(|| me.model().ok())
-            .ok_or(Error::NotFound)?;
+        let model = match configured_companion {
+            Some(m) => m,
+            None => g
+                .peds_near(at, COPY_RADIUS_M)
+                .first()
+                .and_then(|p| p.model().ok())
+                .or_else(|| me.model().ok())
+                .ok_or(Error::NotFound)?,
+        };
         g.sequence("viper/companion")
             .require(MODEL_WAIT_MS, move |g| g.request_model(model).unwrap_or(false))
             .then(move |g| {
@@ -136,26 +192,29 @@ fn register(m: &mut Mod) {
                 let heading = me.heading()? + core::f32::consts::PI;
                 let ped = g.spawn_ped(model, me.ahead(COMPANION_DISTANCE_M)?, heading)?;
                 let _ = ped.reset_alpha();
-                g.notify("Companion spawned");
+                let _ = g.notify("Companion spawned");
                 Ok(())
             })
             .start();
         Ok(())
     });
 
-    m.action("spawn_prop", Key::F11, |g| {
+    m.action("spawn_prop", Key::F11, move |g| {
         let me = g.player()?;
-        let model = g
-            .objects_near(me.ahead(PROP_DISTANCE_M)?, 40.0)
-            .iter()
-            .find_map(|o| o.model().ok().filter(|m| m.hash() != 0))
-            .ok_or(Error::NotFound)?;
+        let model = match configured_prop {
+            Some(m) => m,
+            None => g
+                .objects_near(me.ahead(PROP_DISTANCE_M)?, COPY_RADIUS_M)
+                .iter()
+                .find_map(|o| o.model().ok().filter(|m| m.hash() != 0))
+                .ok_or(Error::NotFound)?,
+        };
         g.sequence("viper/prop")
             .require(MODEL_WAIT_MS, move |g| g.request_model(model).unwrap_or(false))
             .then(move |g| {
                 let me = g.player()?;
                 g.spawn_object_on_ground(model, me.ahead(PROP_DISTANCE_M)?, me.heading()?)?;
-                g.notify("Prop placed");
+                let _ = g.notify("Prop placed");
                 Ok(())
             })
             .start();
@@ -167,28 +226,49 @@ fn register(m: &mut Mod) {
     m.menu(Key::F4, Trainer::default());
 }
 
-// Small stateless toggle mirror; the authoritative value is read from the player each call.
-fn never_wanted_state() -> bool {
-    static NEVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    NEVER.load(core::sync::atomic::Ordering::Relaxed)
-}
-fn set_never_wanted_state(on: bool) {
-    static NEVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    NEVER.store(on, core::sync::atomic::Ordering::Relaxed);
+/// The `vehicle` setting in `viper.toml`.
+enum Choice {
+    Hash(Model),
+    Name(String),
 }
 
-fn configured_vehicle(g: &Game<'_>) -> Model {
-    // First cheat-table model is known-good in this build; otherwise nearest live vehicle.
-    if let Some(&m) = CHEAT_TABLE.first() {
-        return m;
+/// A 64-bit model hash, as `0x...` or decimal.
+fn parse_hash(v: &str) -> Option<Model> {
+    let v = v.trim();
+    match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(&hex.replace('_', ""), 16).ok(),
+        None => v.parse::<u64>().ok(),
     }
-    g.nearest_vehicle(80.0).and_then(|v| v.model()).unwrap_or(JASON)
+    .map(Model::from_hash)
+}
+
+fn nearest_vehicle_model(g: &Game<'_>) -> Result<Model> {
+    match g.nearest_vehicle(COPY_RADIUS_M) {
+        Ok(v) => v.model(),
+        Err(Error::NotFound) => CHEAT_TABLE
+            .into_iter()
+            .find(|&m| g.request_model(m).is_ok())
+            .ok_or(Error::NotFound),
+        Err(e) => Err(e),
+    }
+}
+
+static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
+
+fn never_wanted_state() -> bool {
+    NEVER_WANTED.load(Ordering::Relaxed)
+}
+
+fn set_never_wanted_state(on: bool) {
+    NEVER_WANTED.store(on, Ordering::Relaxed);
 }
 
 /// Multi-tick vehicle spawn: stream the model, create, then let physics settle for a few
-/// ticks before alpha repair / engine-on / optional warp-in. This is the fix for
-/// transparent, frozen or "can't drive them yet" cars.
+/// ticks before alpha repair / engine-on / optional warp-in. Tracks the exact spawned
+/// vehicle by script handle so nearby traffic is never mistaken for it.
 fn spawn_vehicle(g: &Game<'_>, model: Model, warp: bool) -> Result<()> {
+    let spawned: Rc<Cell<Option<ScriptHandle>>> = Rc::new(Cell::new(None));
+    let spawned_in = Rc::clone(&spawned);
     g.sequence("viper/spawn_vehicle")
         .then(move |g| {
             let me = g.player()?;
@@ -198,6 +278,7 @@ fn spawn_vehicle(g: &Game<'_>, model: Model, warp: bool) -> Result<()> {
             let at = me.ahead(SPAWN_DISTANCE_M)?;
             let heading = me.heading()?;
             let car = g.spawn_vehicle(model, at, heading)?;
+            spawned_in.set(car.entity().handle().ok());
             let _ = car.reset_alpha();
             let _ = car.repair();
             let _ = car.set_engine_on(true, true, false);
@@ -206,8 +287,10 @@ fn spawn_vehicle(g: &Game<'_>, model: Model, warp: bool) -> Result<()> {
         })
         .wait(400)
         .then(move |g| {
-            // nearest_vehicle excludes the player's own vehicle, so this is the fresh spawn.
-            let car = g.nearest_vehicle(30.0)?;
+            let car = spawned
+                .get()
+                .and_then(|h| g.vehicle_from_handle(h))
+                .ok_or(Error::NotFound)?;
             let _ = car.repair();
             let _ = car.flip_upright();
             let _ = car.reset_alpha();
@@ -215,9 +298,9 @@ fn spawn_vehicle(g: &Game<'_>, model: Model, warp: bool) -> Result<()> {
             let _ = car.set_invincible(false);
             if warp {
                 g.player()?.enter(&car)?;
-                g.notify("Vehicle ready — seated, solid, engine on");
+                let _ = g.notify("Vehicle ready — seated, solid, engine on");
             } else {
-                g.notify("Vehicle ready — solid, engine on");
+                let _ = g.notify("Vehicle ready — solid, engine on");
             }
             viper::log!("vehicle settled: alpha reset, repaired, engine on, warp={warp}");
             Ok(())
@@ -226,42 +309,45 @@ fn spawn_vehicle(g: &Game<'_>, model: Model, warp: bool) -> Result<()> {
     Ok(())
 }
 
-fn vehicle_quick(g: &Game<'_>, action: u32) -> Result<()> {
+/// Runs `f` on the vehicle the player is in.
+fn with_vehicle<T>(g: &Game<'_>, f: impl FnOnce(&viper::Vehicle<'_>) -> Result<T>) -> Result<T> {
     let me = g.player()?;
-    let car = me.vehicle()?.ok_or(Error::NotFound)?;
-    match action {
+    let v = me.vehicle()?.ok_or(Error::Refused("you're not in a vehicle"))?;
+    f(&v)
+}
+
+fn vehicle_quick(g: &Game<'_>, action: u32) -> Result<()> {
+    with_vehicle(g, |car| match action {
         0 => {
             let _ = car.repair();
             let _ = car.set_dirt(0.0);
             let _ = car.reset_alpha();
-            g.notify("Repaired & washed");
+            let _ = g.notify("Repaired & washed");
+            Ok(())
         }
         1 => {
             car.flip_upright()?;
-            g.notify("Flipped upright");
+            let _ = g.notify("Flipped upright");
+            Ok(())
         }
         2 => {
-            let _ = car.repair();
-            let _ = car.reset_alpha();
-            car.set_engine_on(true, true, false)?;
-            let _ = car.set_power_percent(0.0);
-            g.notify("Unlocked, engine on");
+            car.boost(BOOST_SPEED)?;
+            let _ = g.notify("Boost");
+            Ok(())
         }
-        3 => {
-            let was_driving = true;
+        6 => {
             car.delete()?;
-            let _ = was_driving;
-            g.notify("Current vehicle deleted");
+            let _ = g.notify("Current vehicle deleted");
+            Ok(())
         }
-        _ => return Err(Error::InvalidArgument("unknown vehicle action")),
-    }
-    Ok(())
+        _ => Err(Error::InvalidArgument("unknown vehicle action")),
+    })
 }
 
-/// Give ONE specific weapon and equip it with full ammo. This build's limited
+/// Give ONE specific weapon and equip it with `ammo` rounds. This build's limited
 /// carry picker refuses bulk give-all, so no bulk path exists. If the slot is
 /// full, drop the weapon in hand / remove one carried weapon first (verified APIs).
-fn equip_weapon(g: &Game<'_>, weapon: Weapon, label: String) -> Result<()> {
+fn equip_weapon(g: &Game<'_>, weapon: Weapon, label: String, ammo: u32) -> Result<()> {
     let me = g.player()?;
     if me.vehicle()?.is_some() {
         return Err(Error::Refused("get out of the vehicle first"));
@@ -269,7 +355,7 @@ fn equip_weapon(g: &Game<'_>, weapon: Weapon, label: String) -> Result<()> {
     if me.has_weapon(weapon).unwrap_or(false) {
         me.select_weapon(weapon)?;
         let _ = me.fill_clip(weapon);
-        g.notify(&format!("Equipped {label}"));
+        let _ = g.notify(&format!("Equipped {label}"));
         return Ok(());
     }
     g.after(0, move |g| {
@@ -290,10 +376,10 @@ fn equip_weapon(g: &Game<'_>, weapon: Weapon, label: String) -> Result<()> {
         if !me.can_take_weapon(weapon).unwrap_or(false) {
             return Err(Error::Refused("weapon slot full — drop a weapon first"));
         }
-        me.give_weapon(weapon, MENU_AMMO)?;
+        me.give_weapon(weapon, ammo)?;
         me.select_weapon(weapon)?;
         let _ = me.fill_clip(weapon);
-        g.notify(&format!("Equipped {label} with {MENU_AMMO} rounds"));
+        let _ = g.notify(&format!("Equipped {label} with {ammo} rounds"));
         Ok(())
     });
     Ok(())
@@ -302,7 +388,7 @@ fn equip_weapon(g: &Game<'_>, weapon: Weapon, label: String) -> Result<()> {
 /// Remove all carried weapons (verified `Ped::remove_all_weapons`).
 fn clear_weapons(g: &Game<'_>) -> Result<()> {
     let removed = g.player()?.remove_all_weapons()?;
-    g.notify(&format!("Dropped {removed} weapon(s)"));
+    let _ = g.notify(&format!("Dropped {removed} weapon(s)"));
     Ok(())
 }
 
@@ -315,7 +401,7 @@ fn refill_ammo(g: &Game<'_>) -> Result<()> {
             let _ = me.fill_clip(w.weapon);
         }
     }
-    g.notify("Ammo refilled");
+    let _ = g.notify("Ammo refilled");
     Ok(())
 }
 
@@ -421,7 +507,7 @@ fn switch_character(g: &Game<'_>, model: Model, name: &'static str) -> Result<()
                 viper::log!("character: reset alpha {alpha} -> 255 on the new ped");
             }
             g.release_model(model);
-            g.notify(&format!("Playing as {name}"));
+            let _ = g.notify(&format!("Playing as {name}"));
             viper::log!("character: visible check ok for {name} ({model})");
             Ok(())
         })
@@ -445,6 +531,8 @@ fn switch_to_nearest_visible(g: &Game<'_>) -> Result<()> {
 fn waypoint_teleport(g: &Game<'_>) -> Result<()> {
     let (x, y) = g.waypoint().ok_or(Error::Refused("no waypoint on the map"))?;
     let at = Vec3::new(x, y, 0.0);
+    let was_invincible = Rc::new(Cell::new(false));
+    let was_invincible_in = Rc::clone(&was_invincible);
     g.sequence("viper/waypoint_teleport")
         .then(move |g| {
             g.request_collision_at(at)?;
@@ -454,7 +542,11 @@ fn waypoint_teleport(g: &Game<'_>) -> Result<()> {
         .wait(500)
         .then(move |g| {
             let me = g.player()?;
-            let _ = me.set_invincible(true);
+            let already = me.is_invincible().unwrap_or(false);
+            was_invincible_in.set(already);
+            if !already {
+                let _ = me.set_invincible(true);
+            }
             if let Some(car) = me.vehicle()? {
                 // Best effort for a driving teleport: move the vehicle high and let it settle.
                 let high = Vec3::new(at.x, at.y, me.position()?.z + 8.0);
@@ -467,18 +559,21 @@ fn waypoint_teleport(g: &Game<'_>) -> Result<()> {
         .wait(1200)
         .then(move |g| {
             let me = g.player()?;
-            let _ = me.set_invincible(false);
+            if !was_invincible.get() {
+                let _ = me.set_invincible(false);
+            }
             let _ = me.reset_alpha();
-            g.notify("Teleported to waypoint");
+            let _ = g.notify("Teleported to waypoint");
             Ok(())
         })
         .start();
-    let _ = COLLISION_WAIT_MS;
     Ok(())
 }
 
 fn teleport_to(g: &Game<'_>, at: Vec3, label: &str) -> Result<()> {
     let label = label.to_string();
+    let was_invincible = Rc::new(Cell::new(false));
+    let was_invincible_in = Rc::clone(&was_invincible);
     g.sequence("viper/teleport")
         .then(move |g| {
             g.request_collision_at(at)?;
@@ -488,11 +583,14 @@ fn teleport_to(g: &Game<'_>, at: Vec3, label: &str) -> Result<()> {
         .wait(400)
         .then(move |g| {
             let me = g.player()?;
-            let _ = me.set_invincible(true);
+            let already = me.is_invincible().unwrap_or(false);
+            was_invincible_in.set(already);
+            if !already {
+                let _ = me.set_invincible(true);
+            }
             if let Some(car) = me.vehicle()? {
-                let high = Vec3::new(at.x, at.y, at.z + 6.0);
+                let high = Vec3::new(at.x, at.y, at.z + 2.0);
                 let _ = car.set_position(high);
-                let _ = me.teleport(Vec3::new(at.x, at.y, at.z + 2.0));
             } else {
                 me.teleport(Vec3::new(at.x, at.y, at.z + 1.0))?;
             }
@@ -501,9 +599,11 @@ fn teleport_to(g: &Game<'_>, at: Vec3, label: &str) -> Result<()> {
         .wait(900)
         .then(move |g| {
             let me = g.player()?;
-            let _ = me.set_invincible(false);
+            if !was_invincible.get() {
+                let _ = me.set_invincible(false);
+            }
             let _ = me.reset_alpha();
-            g.notify(&format!("Teleported: {}", label.as_str()));
+            let _ = g.notify(&format!("Teleported: {}", label.as_str()));
             Ok(())
         })
         .start();
@@ -545,7 +645,7 @@ fn inspect(g: &Game<'_>) -> Result<()> {
     for o in objs.iter().take(5) {
         viper::log!("  obj  {} at {:?}", o.model()?, o.position()?);
     }
-    g.notify(&format!("Inspector: {}p / {}v / {}o", peds.len(), cars.len(), objs.len()));
+    let _ = g.notify(&format!("Inspector: {}p / {}v / {}o", peds.len(), cars.len(), objs.len()));
     Ok(())
 }
 
@@ -626,20 +726,20 @@ impl Trainer {
     }
 
     fn vehicles_page(&self, g: &Game<'_>) -> Page {
-        let me = match g.player() {
-            Ok(p) => p,
-            Err(_) => return Page::new(VEHICLES, "Vehicles", alloc::vec![]),
-        };
-        let car = me.vehicle().ok().flatten();
-        let in_car = car.is_some();
-        let engine = car.and_then(|v| v.is_engine_on().ok()).unwrap_or(false);
+        let in_car = g.player().ok().is_some_and(|p| p.vehicle().ok().flatten().is_some());
+        let invincible = with_vehicle(g, |v| v.is_invincible()).unwrap_or(false);
+        let engine = with_vehicle(g, |v| v.is_engine_on()).unwrap_or(false);
+        let power = with_vehicle(g, |v| v.power_percent()).unwrap_or(0.0) > 0.0;
         Page::new(
             VEHICLES,
             "Vehicles",
             alloc::vec![
                 Row::action("Repair & Wash").description("Repair, clean and reset alpha."),
-                Row::action("Flip Upright"),
-                Row::action("Unlock & Start Engine").detail(if engine { "engine on" } else { "engine off" }),
+                Row::action("Flip Upright").description("Puts it back on its wheels."),
+                Row::action("Boost").description("Shoots it forward."),
+                Row::toggle("Invincible vehicle", invincible).description("The vehicle you're in takes no damage."),
+                Row::toggle("Engine", engine).description("Starts or stops the engine; a stopped engine stays off."),
+                Row::toggle("More power", power).description("Half again the top speed and pull."),
                 Row::action("Delete Current Vehicle"),
                 Row::toggle("Warp Into Spawned", self.warp_spawned).description("Seat after physics settles."),
                 Row::submenu("Spawn by Type").description(if in_car { "Exit current vehicle first" } else { "Sports, Muscle, Bikes, ..." }),
@@ -744,11 +844,11 @@ impl MenuHandler for Trainer {
             Event::Selected { page: PLAYER, row } => match row {
                 0 => {
                     g.player()?.heal()?;
-                    g.notify("Healed");
+                    let _ = g.notify("Healed");
                 }
                 11 => {
                     g.player()?.clear_wanted_level()?;
-                    g.notify("Wanted level cleared");
+                    let _ = g.notify("Wanted level cleared");
                 }
                 12 => menu.push(Page::new(100, "Relationship status", self.relationship_rows())),
                 13 => menu.push(Page::new(101, "Criminal status", self.criminal_rows())),
@@ -772,13 +872,12 @@ impl MenuHandler for Trainer {
                     10 => me.set_can_ragdoll(!on).map(|_| "No ragdoll"),
                     _ => Ok(""),
                 }?;
-                g.notify(&format!("{label}: {}", if on { "on" } else { "off" }));
+                let _ = g.notify(&format!("{label}: {}", if on { "on" } else { "off" }));
             }
 
             Event::Selected { page: VEHICLES, row } => match row {
-                0 | 1 | 2 | 3 => vehicle_quick(g, row as u32)?,
-                4 => {}
-                5 => {
+                0 | 1 | 2 | 6 => vehicle_quick(g, row as u32)?,
+                8 => {
                     if self.vehicles.is_empty() {
                         self.vehicles = g.vehicle_models();
                     }
@@ -786,10 +885,25 @@ impl MenuHandler for Trainer {
                 }
                 _ => {}
             },
-            Event::Toggled { page: VEHICLES, row: 4, on } => {
-                self.warp_spawned = on;
-                g.notify(&format!("Warp into spawned: {}", if on { "on" } else { "off" }));
-            }
+            Event::Toggled { page: VEHICLES, row, on } => match row {
+                3 => {
+                    with_vehicle(g, |v| v.set_invincible(on))?;
+                    let _ = g.notify(&format!("Invincible vehicle: {}", if on { "on" } else { "off" }));
+                }
+                4 => {
+                    with_vehicle(g, |v| v.set_engine_on(on, true, !on))?;
+                    let _ = g.notify(&format!("Engine: {}", if on { "on" } else { "off" }));
+                }
+                5 => {
+                    with_vehicle(g, |v| v.set_power_percent(if on { POWER_PERCENT } else { 0.0 }))?;
+                    let _ = g.notify(&format!("More power: {}", if on { "on" } else { "off" }));
+                }
+                7 => {
+                    self.warp_spawned = on;
+                    let _ = g.notify(&format!("Warp into spawned: {}", if on { "on" } else { "off" }));
+                }
+                _ => {}
+            },
             Event::Selected { page: VEH_TYPES, row } => {
                 self.vehicle_cat = row;
                 let list: Vec<&VehicleModel> = self
@@ -837,7 +951,7 @@ impl MenuHandler for Trainer {
             },
             Event::Toggled { page: WEAPONS, row: 1, on } => {
                 g.player()?.set_infinite_ammo(on)?;
-                g.notify(&format!("Infinite ammo: {}", if on { "on" } else { "off" }));
+                let _ = g.notify(&format!("Infinite ammo: {}", if on { "on" } else { "off" }));
             }
             Event::Selected { page: WEAP_CAT, row } => {
                 let cat = self.weapon_cat;
@@ -847,7 +961,7 @@ impl MenuHandler for Trainer {
                     .filter(|w| weapon_group_index(&w.group) == cat)
                     .collect();
                 if let Some(w) = list.get(row) {
-                    equip_weapon(g, w.weapon, w.label())?;
+                    equip_weapon(g, w.weapon, w.label(), MENU_AMMO)?;
                     menu.close();
                 }
             }
@@ -855,11 +969,11 @@ impl MenuHandler for Trainer {
             Event::Selected { page: CHARACTER, row } => match row {
                 0 => {
                     g.restore_player_model()?;
-                    g.notify("Back to your own character");
+                    let _ = g.notify("Back to your own character");
                 }
                 1 => switch_character(g, CHARACTERS[0].1, CHARACTERS[0].0)?,
                 2 | 3 => {
-                    g.notify("Use F10 (companion) / F11 (prop) for verified spawning");
+                    let _ = g.notify("Use F10 (companion) / F11 (prop) for verified spawning");
                 }
                 4 => switch_to_nearest_visible(g)?,
                 _ => {}
@@ -906,12 +1020,12 @@ impl MenuHandler for Trainer {
                         let at = g.player()?.position()?;
                         g.store().set_vec3(&key, at)?;
                         g.store().save()?;
-                        g.notify(&format!("Saved slot {} ({:.1}, {:.1}, {:.1})", slot + 1, at.x, at.y, at.z));
+                        let _ = g.notify(&format!("Saved slot {} ({:.1}, {:.1}, {:.1})", slot + 1, at.x, at.y, at.z));
                     }
                     2 => {
                         let _ = g.store().remove(&key);
                         let _ = g.store().save();
-                        g.notify(&format!("Cleared slot {}", slot + 1));
+                        let _ = g.notify(&format!("Cleared slot {}", slot + 1));
                     }
                     _ => {}
                 }
@@ -920,40 +1034,40 @@ impl MenuHandler for Trainer {
             Event::Selected { page: WORLD, row } if (1..=TIMES.len()).contains(&row) => {
                 let (name, hour) = TIMES[row - 1];
                 g.set_clock(hour, 0)?;
-                g.notify(&format!("{name} ({hour}:00)"));
+                let _ = g.notify(&format!("{name} ({hour}:00)"));
             }
             Event::Selected { page: WORLD, row: 0 } => waypoint_teleport(g)?,
             Event::Toggled { page: WORLD, row: 5, on } => {
                 g.freeze_clock(on);
-                g.notify(&format!("Freeze time: {}", if on { "on" } else { "off" }));
+                let _ = g.notify(&format!("Freeze time: {}", if on { "on" } else { "off" }));
             }
             Event::Toggled { page: WORLD, row: 7, on } => {
                 g.set_slow_motion(on.then_some(SLOW))?;
-                g.notify(&format!("Slow motion: {}", if on { "on" } else { "off" }));
+                let _ = g.notify(&format!("Slow motion: {}", if on { "on" } else { "off" }));
             }
             Event::Selected { page: WORLD, row: 8 } => {
                 let (v, p) = g.clear_area(CLEAR_RADIUS)?;
-                g.notify(&format!("Cleared {v} vehicles and {p} people"));
+                let _ = g.notify(&format!("Cleared {v} vehicles and {p} people"));
             }
             Event::Selected { page: WORLD, row: 9 } => {
-                g.notify(if g.skip_mission()? { "Skipping mission" } else { "No mission to skip" });
+                let _ = g.notify(if g.skip_mission()? { "Skipping mission" } else { "No mission to skip" });
             }
             Event::Toggled { page: WORLD, row: 10, on } => {
                 if let Some(id) = self.skip_task.take() {
                     g.cancel(id);
                 }
+                let _ = g.set_always_offer_skip_checkpoint(on);
                 self.skip_checkpoint = on;
                 if on {
-                    let _ = g.set_always_offer_skip_checkpoint(true);
                     self.skip_task = Some(g.every(2000, |g| {
                         let _ = g.set_always_offer_skip_checkpoint(true);
                         Ok(viper::Flow::Continue)
                     }));
                 }
-                g.notify(&format!("Skip checkpoint: {}", if on { "on" } else { "off" }));
+                let _ = g.notify(&format!("Skip checkpoint: {}", if on { "on" } else { "off" }));
             }
             Event::Selected { page: WORLD, row: 11 } => {
-                g.notify(if g.skip_cutscene()? { "Cutscene skipped" } else { "No cutscene" });
+                let _ = g.notify(if g.skip_cutscene()? { "Cutscene skipped" } else { "No cutscene" });
             }
             Event::Selected { page: WORLD, row: 12 } => {
                 let mut list: Vec<Model> = g.object_models().into_iter().filter(|m| m.hash() != 0).collect();
@@ -969,7 +1083,7 @@ impl MenuHandler for Trainer {
                     .then(move |g| {
                         let me = g.player()?;
                         g.spawn_object_on_ground(model, me.ahead(PROP_DISTANCE_M)?, me.heading()?)?;
-                        g.notify("Prop placed");
+                        let _ = g.notify("Prop placed");
                         Ok(())
                     })
                     .start();
@@ -987,10 +1101,10 @@ impl MenuHandler for Trainer {
             Event::Selected { page: WEATHER, row } => {
                 if row == 0 {
                     g.clear_weather();
-                    g.notify("Weather: natural");
+                    let _ = g.notify("Weather: natural");
                 } else if let Some(&h) = self.weather.get(row - 1) {
                     g.set_weather(h)?;
-                    g.notify(&format!("Weather: {h:#010x}"));
+                    let _ = g.notify(&format!("Weather: {h:#010x}"));
                 }
             }
 
@@ -999,7 +1113,7 @@ impl MenuHandler for Trainer {
                 1 => look(g)?,
                 2 => {
                     let p = g.player()?.position()?;
-                    g.notify(&format!("Coords: {:.1}, {:.1}, {:.1}", p.x, p.y, p.z));
+                    let _ = g.notify(&format!("Coords: {:.1}, {:.1}, {:.1}", p.x, p.y, p.z));
                     viper::log!("coords: {:.1}, {:.1}, {:.1}", p.x, p.y, p.z);
                 }
                 _ => {}
@@ -1011,7 +1125,7 @@ impl MenuHandler for Trainer {
                 }
                 if row == 0 {
                     self.fixed_relationship = None;
-                    g.notify("Relationship: natural");
+                    let _ = g.notify("Relationship: natural");
                 } else if let Some(&level) = RelationshipLevel::ALL.get(row - 1) {
                     g.set_relationship_level(level)?;
                     self.fixed_relationship = Some(level);
@@ -1019,7 +1133,7 @@ impl MenuHandler for Trainer {
                         let _ = g.set_relationship_level(level);
                         Ok(viper::Flow::Continue)
                     }));
-                    g.notify(&format!("Relationship: {}", level.label()));
+                    let _ = g.notify(&format!("Relationship: {}", level.label()));
                 }
             }
             Event::Selected { page: 101, row } => {
@@ -1028,7 +1142,7 @@ impl MenuHandler for Trainer {
                 }
                 if row == 0 {
                     self.fixed_criminal = None;
-                    g.notify("Criminal status: natural");
+                    let _ = g.notify("Criminal status: natural");
                 } else if let Some(&status) = CriminalStatus::ALL.get(row - 1) {
                     g.set_criminal_status(status)?;
                     self.fixed_criminal = Some(status);
@@ -1036,7 +1150,7 @@ impl MenuHandler for Trainer {
                         let _ = g.set_criminal_status(status);
                         Ok(viper::Flow::Continue)
                     }));
-                    g.notify(&format!("Criminal status: {}", status.label()));
+                    let _ = g.notify(&format!("Criminal status: {}", status.label()));
                 }
             }
             _ => {}
