@@ -3,7 +3,7 @@ name = "viper-release"
 description = "Maintainer tool: generates the update signing key, writes and signs update manifests and the mod store index."
 version.workspace = true
 edition.workspace = true
-license-file = "../../LICENSE-POLYFORM-STRICT"
+license.workspace = true
 repository.workspace = true
 publish = false
 

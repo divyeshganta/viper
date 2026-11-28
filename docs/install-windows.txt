@@ -58,6 +58,6 @@ IF IT DOESN'T START
        - Settings: put viper.toml next to the game to change hotkeys or trainer settings.
 After a game update: viper.exe supports build 1.0.2.1 only and tells you if yours differs.
 
-viper.exe is VIper (LGPL-2.1-or-later) built together with VIctory (GPL-3.0-or-later,
-https://github.com/Marvisak/VIctory), so as a whole it is GPL-3.0-or-later. "viper --license"
-shows the licenses (and the menu font's, DejaVu Sans) and where the source code is.
+viper.exe is VIper built together with VIctory (https://github.com/Marvisak/VIctory), licensed
+under the GPL-3.0-or-later. "viper --license" shows the licenses (and the menu font's, DejaVu Sans)
+and where the source code is.

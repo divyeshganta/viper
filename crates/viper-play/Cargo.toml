@@ -3,8 +3,7 @@ name = "viper-play"
 description = "viper.exe: finds your copy of the game, patches it with the built-in mod and runs it with VIctory, in one file."
 version.workspace = true
 edition.workspace = true
-# Links VIctory as AnyXboxX builds it (GPL-3.0-or-later), so this program as a whole is GPL-3.0-or-later.
-license = "GPL-3.0-or-later"
+license.workspace = true
 repository.workspace = true
 
 [[bin]]

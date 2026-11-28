@@ -54,9 +54,9 @@ USAGE:
   viper ... -- <arguments>      pass arguments to the game
   viper --license               licenses, and where the source code is
 
-viper.exe is VIper (LGPL-2.1-or-later) linked with VIctory (GPL-3.0-or-later); as a whole it is
-GPL-3.0-or-later. Settings: viper.toml next to the game. Logs: %LOCALAPPDATA%\\VIper\\launcher.log
-(starting the game), viper.log next to the game (the mods, once the game runs).
+viper.exe is VIper linked with VIctory, licensed under the GPL-3.0-or-later. Settings: viper.toml
+next to the game. Logs: %LOCALAPPDATA%\\VIper\\launcher.log (starting the game), viper.log next to
+the game (the mods, once the game runs).
 ";
 
 /// The cool_fox (VIctory) commit built in (the rev in Cargo.toml): VIper's fork of cool_fox,
@@ -67,18 +67,15 @@ const COOL_FOX_REV: &str = "315e0b3c6a7eb947ec5c47336ba19c0068284c81";
 /// `viper --license`: what the GPL asks to go with the program, since it ships as viper.exe alone.
 fn license() -> String {
     format!(
-        "viper.exe {version}: VIper (LGPL-2.1-or-later) linked with VIctory (GPL-3.0-or-later); as a whole\n\
-         it is licensed under the GNU General Public License, version 3 or (at your option) any later\n\
-         version, without any warranty. Complete source code:\n\
+        "viper.exe {version}: VIper linked with VIctory, licensed under the GNU General Public License,\n\
+         version 3 or (at your option) any later version, without any warranty. Complete source code:\n\
          \x20 VIper:   https://github.com/viper-community/viper/tree/v{version}\n\
          \x20 VIctory (cool_fox, VIper's fork): https://github.com/viper-community/cool_fox/tree/{COOL_FOX_REV}\n\
          The menu font is DejaVu Sans (license below).\n\n\
          ==== GNU General Public License, version 3 ====\n\n{gpl}\n\
-         ==== VIper: GNU Lesser General Public License, version 2.1 ====\n\n{lgpl}\n\
          ==== DejaVu fonts ====\n\n{dejavu}",
         version = env!("CARGO_PKG_VERSION"),
-        gpl = include_str!("../LICENSE-GPL-3.0"),
-        lgpl = include_str!("../../../LICENSE"),
+        gpl = include_str!("../../../LICENSE"),
         dejavu = include_str!("../../viper/menu/DejaVu-LICENSE"),
     )
 }
