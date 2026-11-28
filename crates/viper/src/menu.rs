@@ -249,6 +249,17 @@ impl Menu {
                     RowKind::Action | RowKind::Submenu => Event::Selected { page: id, row },
                 });
             }
+            // Feature branch: WASD aliases for keyboard-only menu navigation.
+            // Only when the page has no search field, so typing in search still works.
+            Input::Char(c) if page.search.is_none() && matches!(c.to_ascii_lowercase(), 'w' | 'a' | 's' | 'd') && n > 0 => {
+                match c.to_ascii_lowercase() {
+                    'w' => page.selected = (page.selected + n - 1) % n,
+                    's' => page.selected = (page.selected + 1) % n,
+                    'a' => page.selected = page.selected.saturating_sub(VISIBLE_ROWS),
+                    'd' => page.selected = (page.selected + VISIBLE_ROWS).min(n - 1),
+                    _ => {}
+                }
+            }
             Input::Char(c) => {
                 let search = page.search.as_mut()?;
                 if search.chars().count() >= MAX_SEARCH || (c == ' ' && search.is_empty()) {
