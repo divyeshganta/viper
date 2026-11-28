@@ -72,15 +72,14 @@ fn register(m: &mut Mod) {
             None => Choice::Name(v.into()),
         }
     });
-    let weapons: Vec<Weapon> = match m.setting("weapons") {
+    // Keep raw tokens: display names must be resolved against the live catalog,
+    // not hashed at registration (joaat of a display name is not a weapon hash).
+    let weapon_tokens: Vec<String> = match m.setting("weapons") {
         Some(list) => list
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|w| match w.strip_prefix("0x").map(|h| u32::from_str_radix(&h.replace('_', ""), 16)) {
-                Some(Ok(hash)) => Weapon::from_hash(hash),
-                _ => Weapon::from_name(w),
-            })
+            .map(String::from)
             .collect(),
         None => Vec::new(),
     };
@@ -92,12 +91,12 @@ fn register(m: &mut Mod) {
             return Err(Error::Refused("already in a vehicle"));
         }
         let model = match &configured {
-            Some(Choice::Hash(m)) => *m,
+            Some(Choice::Hash(m)) if g.is_model_loaded(*m).is_ok() => *m,
             Some(Choice::Name(name)) => match g.find_vehicle_models(name).first() {
-                Some(v) => v.model,
-                None => return Err(Error::NotFound),
+                Some(v) if g.is_model_loaded(v.model).is_ok() => v.model,
+                _ => nearest_vehicle_model(g)?,
             },
-            None => nearest_vehicle_model(g)?,
+            _ => nearest_vehicle_model(g)?,
         };
         spawn(g, model)
     });
@@ -124,26 +123,52 @@ fn register(m: &mut Mod) {
     m.action("spawn_prop", Key::F11, move |g| {
         let me = g.player()?;
         let at = me.ahead(PROP_DISTANCE_M)?;
+        // Props do not stream through model requests; use only a loaded model.
         let model = match prop {
-            Some(m) => m,
-            None => {
-                let near = g.objects_near(at, COPY_RADIUS_M);
-                near.iter().find_map(|o| o.model().ok().filter(|m| m.hash() != 0)).ok_or(Error::NotFound)?
-            }
+            Some(m) if g.is_model_loaded(m).unwrap_or(false) => m,
+            _ => g
+                .objects_near(at, COPY_RADIUS_M)
+                .iter()
+                .find_map(|o| o.model().ok().filter(|m| m.hash() != 0 && g.is_model_loaded(*m).unwrap_or(false)))
+                .ok_or(Error::Refused("no loaded prop nearby; walk closer to one"))?,
         };
         g.spawn_object_on_ground(model, at, me.heading()?)?;
         g.notify("Prop placed")
     });
 
     m.action("give_weapons", Key::F6, move |g| {
-        if weapons.is_empty() {
+        if weapon_tokens.is_empty() {
             return Err(Error::InvalidArgument("no weapons configured: set `weapons` in viper.toml"));
         }
+        let catalog = g.weapons();
         let me = g.player()?;
-        // The last weapon given is the one drawn, so give the first one last.
-        for w in weapons.iter().rev() {
-            me.give_weapon(*w, ammo)?;
+        let mut given = 0;
+        // Give the first configured weapon last so it ends up drawn.
+        for token in weapon_tokens.iter().rev() {
+            let by_hash = token
+                .strip_prefix("0x")
+                .or_else(|| token.strip_prefix("0X"))
+                .and_then(|h| u32::from_str_radix(&h.replace('_', ""), 16).ok())
+                .map(Weapon::from_hash);
+            let pick = by_hash.or_else(|| {
+                catalog
+                    .iter()
+                    .find(|w| w.name.eq_ignore_ascii_case(token) || w.label().eq_ignore_ascii_case(token))
+                    .map(|w| w.weapon)
+            });
+            let Some(w) = pick else {
+                viper::log!("weapons: unknown configured token `{token}`");
+                continue;
+            };
+            match me.give_weapon(w, ammo) {
+                Ok(()) => {
+                    given += 1;
+                    let _ = me.select_weapon(w);
+                }
+                Err(e) => viper::log!("weapons: {token} refused: {e}"),
+            }
         }
+        say(g, &alloc::format!("Given {given} configured weapon(s)"));
         Ok(())
     });
 
@@ -179,7 +204,7 @@ fn look(g: &Game<'_>) -> Result<()> {
         Some(hit) => {
             let d = hit.position.distance(eye);
             match hit.entity {
-                Some(e) => alloc::format!("{:?} {} at {d:.1} m", e.kind(), e.model()?),
+                Some(e) => alloc::format!("{:?} at {d:.1} m", e.kind()),
                 None => alloc::format!("The world (ground or a building) at {d:.1} m"),
             }
         }
@@ -198,9 +223,8 @@ fn inspect(g: &Game<'_>) -> Result<()> {
     let line = |e: &Entity<'_>| -> Result<alloc::string::String> {
         let (hp, max) = e.health().unwrap_or((0.0, 0.0));
         Ok(alloc::format!(
-            "{:?} {} at {:.1} m, {:.1} m/s, health {hp:.0}/{max:.0}",
+            "{:?} at {:.1} m, {:.1} m/s, health {hp:.0}/{max:.0}",
             e.kind(),
-            e.model()?,
             e.position()?.distance(here),
             e.speed().unwrap_or(0.0),
         ))
@@ -229,8 +253,21 @@ fn spawn(g: &Game<'_>, model: Model) -> Result<()> {
     if me.vehicle()?.is_some() {
         return Err(Error::Refused("already in a vehicle"));
     }
-    let car = g.spawn_vehicle(model, me.ahead(SPAWN_DISTANCE_M)?, me.heading()?)?;
-    me.enter(&car)
+    let at = me.ahead(SPAWN_DISTANCE_M)?;
+    let heading = me.heading()?;
+    let car = g.spawn_vehicle(model, at, heading)?;
+    // Keep the exact spawned handle: a nearby traffic car must never be used.
+    let handle = car.handle()?;
+    g.after(400, move |g| {
+        let car = g
+            .vehicle_from_handle(handle)
+            .ok_or(Error::Refused("the spawned vehicle is gone"))?;
+        let _ = car.repair();
+        let _ = car.reset_alpha();
+        let _ = car.set_engine_on(true, true, false);
+        g.player()?.enter(&car)
+    });
+    Ok(())
 }
 
 // Menu pages, and the rows of the fixed pages.
@@ -289,11 +326,9 @@ const CHARACTER: u32 = 7;
 const RELATIONSHIP: u32 = 8;
 const CRIMINAL: u32 = 9;
 /// Characters for the Character page: the name shown and the ped model.
-const CHARACTERS: [(&str, Model); 3] = [
-    ("Jason", Model::from_hash(0xFBF1_DAE4_1545_B75D)),
-    ("Lucia", Model::from_hash(0x6B13_B6B4_3F95_9856)),
-    ("Mandy", Model::from_hash(0x9546_0BFD_B390_7738)),
-];
+// Only the protagonist verified to render visibly in this build is offered.
+// Other story-model hashes can detach the player into an invisible ped.
+const CHARACTERS: [(&str, Model); 1] = [("Jason", Model::from_hash(0xFBF1_DAE4_1545_B75D))];
 /// The sprint multiplier of "Fast run".
 const FAST_RUN: f32 = 1.5;
 
@@ -329,9 +364,13 @@ fn say(g: &Game<'_>, msg: &str) {
 }
 
 impl TrainerMenu {
-    /// Fills the picker with the vehicles matching `query`.
-    fn list(&mut self, query: &str) -> Vec<Row> {
-        let found = catalog::search(&self.vehicles, query);
+    /// Fills the picker with the vehicles matching `query`, dropping entries the
+    /// game does not know (they would fail at spawn with "no such model").
+    fn list(&mut self, g: &Game<'_>, query: &str) -> Vec<Row> {
+        let found: Vec<&VehicleModel> = catalog::search(&self.vehicles, query)
+            .into_iter()
+            .filter(|v| g.is_model_loaded(v.model).is_ok())
+            .collect();
         self.listed = found.iter().map(|v| v.model).collect();
         found
             .into_iter()
@@ -472,12 +511,27 @@ impl MenuHandler for TrainerMenu {
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
         let on_off = |on: bool| if on { "on" } else { "off" };
+        // The menu flips check boxes before calling us; without a vehicle every
+        // Vehicle action would fail and leave the UI lying about live state.
+        let in_vehicle = match g.player() {
+            Ok(p) => p.vehicle().unwrap_or(None).is_some(),
+            Err(_) => false,
+        };
+        if matches!(event, Event::Selected { page: VEHICLE, .. } | Event::Toggled { page: VEHICLE, .. })
+            && !in_vehicle
+        {
+            say(g, "Get in a vehicle first");
+            if let Some(page) = menu.page_mut() {
+                page.set_rows(Self::vehicle_page(g).rows);
+            }
+            return Ok(());
+        }
         match event {
             Event::Selected { page: MAIN, row: MAIN_SPAWN } => {
                 if self.vehicles.is_empty() {
                     self.vehicles = g.vehicle_models();
                 }
-                let rows = self.list("");
+                let rows = self.list(g, "");
                 menu.push(Page::new(SPAWN, "Spawn vehicle", rows).with_search());
             }
             Event::Selected { page: MAIN, row: MAIN_PLAYER } => menu.push(self.player_page(g)?),
@@ -490,13 +544,27 @@ impl MenuHandler for TrainerMenu {
                     .filter(|w| me.can_take_weapon(w.weapon).unwrap_or(false) || me.has_weapon(w.weapon).unwrap_or(false))
                     .collect();
                 self.weapons = available.iter().map(|w| w.weapon).collect();
-                let rows = available.iter().map(|w| Row::action(w.label()).detail(w.group.clone())).collect();
+                let rows = available
+                    .iter()
+                    .map(|w| {
+                        let label = if w.name.is_empty() { w.group.clone() } else { w.name.clone() };
+                        Row::action(label).detail(w.group.clone())
+                    })
+                    .collect();
                 menu.push(Page::new(WEAPONS, "Weapons", rows));
             }
             Event::Selected { page: MAIN, row: MAIN_WORLD } => menu.push(self.world_page(g)),
             Event::Selected { page: WORLD, row: WORLD_TELEPORT } => {
-                g.player()?.teleport_to_waypoint()?;
-                say(g, "Teleporting to the waypoint");
+                // Warm the destination collision first so the ground is ready on landing.
+                if let Some((x, y)) = g.waypoint() {
+                    let at = viper::Vec3::new(x, y, 0.0);
+                    let _ = g.request_collision_at(at);
+                    let _ = g.set_streaming_focus(Some(at), 2000);
+                }
+                match g.player()?.teleport_to_waypoint() {
+                    Ok(()) => say(g, "Teleporting to the waypoint"),
+                    Err(e) => say(g, &alloc::format!("Teleport failed: {e}")),
+                }
             }
             Event::Selected { page: WORLD, row } if (1..=TIMES.len()).contains(&row) => {
                 let (name, hour) = TIMES[row - 1];
@@ -556,7 +624,7 @@ impl MenuHandler for TrainerMenu {
                 self.weathers = types.iter().map(|&(h, _)| h).collect();
                 let mut rows = alloc::vec![Row::action("Natural").description("The weather changes by itself.")];
                 rows.extend(types.iter().map(|&(h, name)| {
-                    let label = if name.is_empty() { alloc::format!("{h:#010x}") } else { name.into() };
+                    let label: alloc::string::String = if name.is_empty() { "Regional weather".into() } else { name.into() };
                     Row::action(label).detail(if held == Some(h) { "current" } else { "" })
                 }));
                 menu.push(Page::new(WEATHER, "Weather", rows));
@@ -574,8 +642,16 @@ impl MenuHandler for TrainerMenu {
             }
             Event::Selected { page: WEAPONS, row } => {
                 if let Some(&w) = self.weapons.get(row) {
-                    g.player()?.give_weapon(w, MENU_AMMO)?;
                     let name = menu.page().and_then(|p| p.rows.get(row)).map(|r| r.label.clone()).unwrap_or_default();
+                    g.after(0, move |g| {
+                        let me = g.player()?;
+                        if !me.can_take_weapon(w).unwrap_or(false) && !me.has_weapon(w).unwrap_or(false) {
+                            return Err(Error::Refused("weapon slot full — drop a weapon first"));
+                        }
+                        me.give_weapon(w, MENU_AMMO)?;
+                        let _ = me.select_weapon(w);
+                        Ok(())
+                    });
                     say(g, &alloc::format!("{name}: {MENU_AMMO} rounds"));
                 }
             }
@@ -601,15 +677,23 @@ impl MenuHandler for TrainerMenu {
                 say(g, &alloc::format!("Invincible vehicle: {}", on_off(on)));
             }
             Event::Search { page: SPAWN, text } => {
-                let rows = self.list(&text);
+                let rows = self.list(g, &text);
                 if let Some(page) = menu.page_mut() {
                     page.set_rows(rows);
                 }
             }
             Event::Selected { page: SPAWN, row } => {
                 if let Some(&model) = self.listed.get(row) {
-                    // A timer step: if the model has to stream in first, it runs again until it is.
-                    g.after(0, move |g| spawn(g, model));
+                    // A timer step: streaming errors are retried, other failures are
+                    // reported once instead of surfacing as a scary "timer failed".
+                    g.after(0, move |g| match spawn(g, model) {
+                        Err(Error::ModelStreaming) => Err(Error::ModelStreaming),
+                        Err(e) => {
+                            say(g, &alloc::format!("{}", e));
+                            Ok(())
+                        }
+                        Ok(()) => Ok(()),
+                    });
                 }
             }
             Event::Selected { page: PLAYER, row: PLAYER_CHARACTER } => {
@@ -686,13 +770,30 @@ impl MenuHandler for TrainerMenu {
                     // The model may need to stream in first: retried until it is.
                     g.after(0, move |g| {
                         g.set_player_model(model)?;
-                        say(g, &alloc::format!("Playing as {name}"));
+                        // Re-resolve PLAYER_PED_ID on a later tick and reset alpha only
+                        // on the NEW ped, never on the stale pre-switch handle.
+                        g.after(250, move |g| {
+                            let handle = viper::commands::player_ped(g);
+                            let me = g.ped_from_handle(handle).ok_or(Error::Refused("PLAYER_PED_ID not ready"))?;
+                            if me.model()? != model {
+                                return Err(Error::Refused("player ped has not switched yet"));
+                            }
+                            if me.alpha()? != 255 {
+                                me.reset_alpha()?;
+                            }
+                            say(g, &alloc::format!("Playing as {name}"));
+                            Ok(())
+                        });
                         Ok(())
                     });
                 }
                 None => {
-                    g.restore_player_model()?;
-                    say(g, "Back to yourself");
+                    if g.player_model_changed() {
+                        g.restore_player_model()?;
+                        say(g, "Back to yourself");
+                    } else {
+                        say(g, "Already yourself");
+                    }
                 }
             },
             Event::Selected { page: PLAYER, row: PLAYER_HEAL } => {
@@ -701,6 +802,14 @@ impl MenuHandler for TrainerMenu {
             }
             Event::Toggled { page: PLAYER, row, on } => {
                 let me = g.player()?;
+                // Invincibility forces every proof on, so turning a proof OFF must
+                // first release invincibility or the check box silently reverts.
+                if !on
+                    && matches!(row, PLAYER_BULLET | PLAYER_FIRE | PLAYER_EXPLOSION | PLAYER_FALL)
+                    && me.is_invincible().unwrap_or(false)
+                {
+                    me.set_invincible(false)?;
+                }
                 let what = match row {
                     PLAYER_INVINCIBLE => me.set_invincible(on).map(|_| "Invincible"),
                     PLAYER_AMMO => me.set_infinite_ammo(on).map(|_| "Infinite ammo"),
